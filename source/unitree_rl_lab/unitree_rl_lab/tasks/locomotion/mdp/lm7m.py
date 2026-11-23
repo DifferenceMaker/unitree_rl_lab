@@ -21,6 +21,25 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
 
+def _rung_value(level) -> float:
+    """the Curriculum/enc_ladder log value of a rung: its half-width, or for a per-joint rung (lm7t) the widest joint's half-width"""
+    return max(float(v) for v in level.values()) if isinstance(level, dict) else float(level)
+
+
+def _set_rung(env, event_term_name: str, level) -> None:
+    """write a rung into the reset event: a number = one band +-level on every joint of the event (offset_range); a dict (lm7t,
+    2026-11-23) = {joint-name regex: half-width} -> offset_range_per_joint, which randomize_encoder_offset uses instead of offset_range"""
+    params = env.event_manager.get_term_cfg(event_term_name).params
+    if isinstance(level, dict):
+        params["offset_range_per_joint"] = {str(k): float(v) for k, v in level.items()}
+    else:
+        params["offset_range"] = (-float(level), float(level))
+
+
+def _rung_str(level) -> str:
+    return ("{" + ", ".join(f"{k}: {float(v):.4f}" for k, v in level.items()) + "}") if isinstance(level, dict) else f"+-{float(level):.3f} rad"
+
+
 def encoder_offset_ladder(
     env: "ManagerBasedRLEnv",
     env_ids,
@@ -51,18 +70,22 @@ def encoder_offset_ladder(
     still holds this step's flags for env_ids. Episodes ending in the first max_episode_length steps of the run are skipped (their
     sums are partial: the random initial episode length). The resume path calls compute(env_ids=None) -> a slice: skipped.
     Returns the current half-width (rad) for the Curriculum/ log.
+
+    PER-JOINT RUNGS (lm7t, 2026-11-23): a rung may be a dict {joint-name regex: half-width rad} instead of a number; it is written to the
+    event's offset_range_per_joint (each joint draws uniform in +-its own half-width) and the log shows the widest joint's half-width.
+    The promotion rule is the same for both kinds.
     """
     if not hasattr(env, "_enc_ladder"):
         env._enc_ladder = {"level": 0, "n": 0, "n_timeout": 0, "income": 0.0, "q": 0.0, "q_base": None,
                            "hold_start": env.common_step_counter, "first_step": env.common_step_counter}
-        env.event_manager.get_term_cfg(event_term_name).params["offset_range"] = (-float(levels[0]), float(levels[0]))
+        _set_rung(env, event_term_name, levels[0])
     S = env._enc_ladder
     step = env.common_step_counter
     if isinstance(env_ids, slice) or len(env_ids) == 0:
         S["first_step"] = S["hold_start"] = step                     # (compute(None) on resume: the run's real first step)
-        return torch.tensor(levels[S["level"]], device=env.device)
+        return torch.tensor(_rung_value(levels[S["level"]]), device=env.device)
     if step - S["first_step"] <= env.max_episode_length:
-        return torch.tensor(levels[S["level"]], device=env.device)
+        return torch.tensor(_rung_value(levels[S["level"]]), device=env.device)
 
     # accumulate the ended episodes: how they ended + what the gate terms paid them
     rm = env.reward_manager
@@ -95,10 +118,9 @@ def encoder_offset_ladder(
             if ok:
                 S["level"] += 1
                 S["hold_start"] = step
-                half = float(levels[S["level"]])
-                env.event_manager.get_term_cfg(event_term_name).params["offset_range"] = (-half, half)
-                print(f"[enc_ladder] step {step}: PROMOTED to level {S['level']} = +-{half:.3f} rad: {why} over {S['n']} episodes")
+                _set_rung(env, event_term_name, levels[S["level"]])
+                print(f"[enc_ladder] step {step}: PROMOTED to level {S['level']} = {_rung_str(levels[S['level']])}: {why} over {S['n']} episodes")
             else:
-                print(f"[enc_ladder] step {step}: HELD at +-{float(levels[S['level']]):.3f} rad: {why} over {S['n']} episodes")
+                print(f"[enc_ladder] step {step}: HELD at {_rung_str(levels[S['level']])}: {why} over {S['n']} episodes")
         S["n"] = 0; S["n_timeout"] = 0; S["income"] = 0.0; S["q"] = 0.0      # the window = the episodes since the last eligible check
-    return torch.tensor(levels[S["level"]], device=env.device)
+    return torch.tensor(_rung_value(levels[S["level"]]), device=env.device)
