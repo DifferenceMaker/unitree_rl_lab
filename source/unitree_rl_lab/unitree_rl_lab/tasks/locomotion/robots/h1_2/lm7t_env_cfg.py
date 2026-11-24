@@ -91,17 +91,23 @@ def gene_enc_ladder_joint(cfg, levels, parent_it: int = IT, nodecay_term: str = 
     """The encoder ladder with PER-JOINT rungs (mdp.encoder_offset_ladder, dict rungs -> offset_range_per_joint). Same promotion rule,
     gate and timing as lm7q's gene_enc_ladder_up. Loud when rung 0 is not the band underneath on every joint (iteration 0 would not be
     the parent's world), when a rung does not widen anything, when a joint widens more than x max_step in one rung (lm7q climbed x1.20 /
-    x1.25 clean, a x1.53 jump is untested), or when a target joint (ankle pitch, hip roll) narrows."""
+    x1.25 clean, a x1.53 jump is untested), or when a target joint (ankle pitch, hip roll) narrows.
+    s6 (2026-11-24): the band underneath may be a PER-JOINT table (offset_range_per_joint, a parent held at the final rung of its own
+    per-joint ladder, lm7t_t58w_surg); then rung 0 must equal that table joint by joint. Without one (every lm7t row) nothing changes."""
     ev = getattr(cfg.events, "encoder_offset", None)
-    assert ev is not None and ev.func is mdp.randomize_encoder_offset and ev.mode == "reset" and "offset_range_per_joint" not in ev.params, \
-        "[lm7t] one band (reset event) underneath"
+    assert ev is not None and ev.func is mdp.randomize_encoder_offset and ev.mode == "reset", "[lm7t] the reset encoder event underneath"
+    under = ev.params.get("offset_range_per_joint")
     lo, hi = (float(x) for x in ev.params["offset_range"])
     assert lo == -hi and hi > 0, f"[lm7t] a symmetric band underneath, got {(lo, hi)}"
     assert list(ev.params["asset_cfg"].joint_names) == list(SW_ENC01_JOINTS), "[lm7t] the 13 leg + torso joints underneath"
     assert cfg.observations.policy.joint_pos_rel.func is mdp.joint_pos_rel_encoder, "[lm7t] the policy reads the encoder frame"
     assert getattr(cfg.curriculum, "enc_ladder", None) is None, "[lm7t] no ladder underneath"
     assert len(levels) >= 2 and all(set(t) == set(RESID) for t in levels), "[lm7t] every rung names the 7 RESID patterns (13 joints)"
-    assert all(abs(float(v) - hi) < 1e-12 for v in levels[0].values()), f"[lm7t] rung 0 = the band underneath +-{hi} on every joint"
+    if under:                                                      # s6: a per-joint band underneath -> rung 0 = it, joint by joint
+        assert set(under) == set(RESID) and all(abs(float(levels[0][j]) - float(under[j])) < 1e-12 for j in RESID), \
+            f"[lm7t] rung 0 = the per-joint band underneath {under}"
+    else:
+        assert all(abs(float(v) - hi) < 1e-12 for v in levels[0].values()), f"[lm7t] rung 0 = the band underneath +-{hi} on every joint"
     for i, (a, b) in enumerate(zip(levels, levels[1:])):
         assert any(b[j] > a[j] for j in RESID), f"[lm7t] rung {i + 1} widens at least one joint"
         assert all(b[j] <= max_step * a[j] + 1e-9 for j in RESID), f"[lm7t] rung {i + 1}: no joint widens more than x{max_step}"
