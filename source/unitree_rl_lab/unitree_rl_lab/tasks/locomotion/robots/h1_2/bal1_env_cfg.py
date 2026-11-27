@@ -19,8 +19,10 @@ LEVERS (all optional keywords; None = the parent's value; the study's jobs state
   torso_lin_vel_xy_w           rewards.torso_lin_vel_xy.weight (-3.0)
   base_pos_xy_l2_from_spawn_w  rewards.base_pos_xy_l2_from_spawn.weight (-0.75)
   feet_air_time_step_w         rewards.feet_air_time_step.weight (-1.0)
-Fixed design constants of the new term (not searched; OPEN for the operator): hand_still_sigma (0.2 m/s; the space states it in every
-job via job.fixed), hand_still_shape ("laplace").
+Fixed design constants of the new term (not searched; OPEN for the operator): hand_still_sigma (0.2 m/s), hand_still_beta (3.0: the
+transition boost, the per-step penalty x (1 + beta m) while the COMMANDED arm travels; operator 2026-11-27 "WHILE the motion of
+manipulating and changing end-effector poses are happening"; 0 = the plain term) -- the space states both in every job via job.fixed --
+and hand_still_shape ("laplace"). NOT levers (the operator approved seven).
 Every lever at its default = the parent's env.yaml key for key (smoke lineage 2026-11-27: EMPTY diff, up to two velocity-command fields
 the trunk's code gained on 11-14 -- single_prob 0.0 = off, single_min -- which the parent's env.yaml predates; lineage_check_study.py
 allows exactly those at their no-op values).
@@ -45,6 +47,7 @@ HAND_STILL_SIGMA = 0.2                             # m/s -- OPEN: Rule 31, sized
                                                    # parent earns E[k] 0.33-0.51 (~37 %); deterministic push-free |u| 0.05-0.12 sits at
                                                    # x 0.25-0.6 where the slope e^-x / sigma is still 2.7-3.9 per m/s (BAL1_DESIGN.md 3)
 HAND_STILL_SHAPE = "laplace"                       # OPEN: "laplace" (slope at stillness) | "gauss"
+HAND_STILL_BETA = 3.0                              # OPEN: the transition boost (mdp.bal1: x (1 + beta m), m = clip(commanded arm speed / 0.3, 0, 1))
 
 
 def p16c_sw_enc01_env(cfg):
@@ -58,21 +61,24 @@ def p16c_sw_enc01_env(cfg):
     gene_enc01(cfg)
 
 
-def gene_hand_still(cfg, weight: float, sigma: float = HAND_STILL_SIGMA, shape: str = HAND_STILL_SHAPE):
-    """rewards.hand_still = hand_still_penalty(sigma, shape) at `weight` (< 0). Loud if the term already exists."""
+def gene_hand_still(cfg, weight: float, sigma: float = HAND_STILL_SIGMA, shape: str = HAND_STILL_SHAPE, beta: float = HAND_STILL_BETA):
+    """rewards.hand_still = hand_still_penalty(sigma, shape, beta) at `weight` (< 0). Loud if the term already exists."""
     assert getattr(cfg.rewards, HAND_STILL_TERM, None) is None, f"[bal1] rewards.{HAND_STILL_TERM} already exists"
     assert float(weight) < 0.0, f"[bal1] hand_still_w is a price (< 0), got {weight}"
     assert shape in mdp.HAND_SHAPES and 0.001 <= float(sigma) <= 0.5, f"[bal1] hand_still shape {shape!r} / sigma {sigma} m/s"
+    assert 0.0 <= float(beta) <= 10.0, f"[bal1] hand_still beta in [0, 10], got {beta}"
     setattr(cfg.rewards, HAND_STILL_TERM, RewTerm(
         func=mdp.hand_still_penalty, weight=float(weight),
-        params={"sigma": float(sigma), "shape": shape,
+        params={"sigma": float(sigma), "shape": shape, "beta": float(beta),
                 "torso_cfg": SceneEntityCfg("robot", body_names="torso_link"),
                 "hand_cfg": SceneEntityCfg("robot", body_names=list(mdp.BAL1_HANDS), preserve_order=True)}))
-    print(f"[bal1] rewards.{HAND_STILL_TERM}: w {float(weight):g}, sigma {1e3 * float(sigma):g} mm/s, shape {shape}", flush=True)
+    print(f"[bal1] rewards.{HAND_STILL_TERM}: w {float(weight):g}, sigma {1e3 * float(sigma):g} mm/s, shape {shape}, transition boost beta "
+          f"{float(beta):g} (x (1 + beta m) while the commanded arm travels)", flush=True)
 
 
 def study_bal1(cfg, hand_still_w=None, upright_bonus_w=None, upright_bonus_std=None, torso_ang_vel_w=None, torso_lin_vel_xy_w=None,
-               base_pos_xy_l2_from_spawn_w=None, feet_air_time_step_w=None, hand_still_sigma=HAND_STILL_SIGMA, hand_still_shape=HAND_STILL_SHAPE):
+               base_pos_xy_l2_from_spawn_w=None, feet_air_time_step_w=None, hand_still_sigma=HAND_STILL_SIGMA, hand_still_shape=HAND_STILL_SHAPE,
+               hand_still_beta=HAND_STILL_BETA):
     """the parent's env (p16c_sw_enc01: HipsArm-DR + stancewide set_params + encoder +-0.01) + the bal1 levers. Every lever at its default
     (None, or hand_still_w 0) = the parent's env bit for bit."""
     p16c_sw_enc01_env(cfg)
@@ -92,5 +98,5 @@ def study_bal1(cfg, hand_still_w=None, upright_bonus_w=None, upright_bonus_std=N
         assert 0.005 <= float(upright_bonus_std) <= 0.2, f"[bal1] upright_bonus_std in [0.005, 0.2] (|g_xy| ~ sin tilt), got {upright_bonus_std}"
         R.upright_bonus.params["std"] = float(upright_bonus_std)
     if hand_still_w is not None and float(hand_still_w) != 0.0:
-        gene_hand_still(cfg, hand_still_w, hand_still_sigma, hand_still_shape)
+        gene_hand_still(cfg, hand_still_w, hand_still_sigma, hand_still_shape, hand_still_beta)
     assert cfg.observations.policy.joint_pos_rel.func is mdp.joint_pos_rel_encoder and cfg.events.encoder_offset is not None, "[bal1] the encoder band kept"
