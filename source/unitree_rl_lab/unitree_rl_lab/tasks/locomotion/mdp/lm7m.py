@@ -17,6 +17,8 @@ from __future__ import annotations
 import torch
 from typing import TYPE_CHECKING
 
+from .curriculums import episode_boundary_due
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
@@ -54,7 +56,8 @@ def encoder_offset_ladder(
     nodecay_tol: float = 1.25,
 ) -> torch.Tensor:
     """Encoder-offset band ladder: the reset event's `offset_range` = +-levels[k]; k climbs one level (never back) at an episode
-    boundary (common_step_counter % max_episode_length == 0) when the rung has been held min_hold_steps env steps (24 per PPO
+    boundary (curriculums.episode_boundary_due: the first reset at or after each multiple of max_episode_length; until 2026-11-27 the
+    exact step only, which froze the ladder for a whole run when no env reset on that step -- s6 seed 7) when the rung has been held min_hold_steps env steps (24 per PPO
     iteration), the step is >= hold_until_step (the critic warm-up: no promotion under a frozen actor) and, over the episodes that ended
     since the last eligible check:
       (a) SURVIVAL: >= survive_frac of them ended by TIME-OUT (not a fall / height termination)                    -- always;
@@ -97,7 +100,7 @@ def encoder_offset_ladder(
         w = rm.get_term_cfg(nodecay_term).weight
         S["q"] += float(rm._episode_sums[nodecay_term][env_ids][to].sum().item()) / (env.max_episode_length_s * w)
 
-    at_boundary = step % env.max_episode_length == 0
+    at_boundary = episode_boundary_due(env, f"enc_ladder:{event_term_name}")
     if at_boundary and step >= hold_until_step and step - S["hold_start"] >= min_hold_steps and S["n"] > 0:
         survive = S["n_timeout"] / S["n"]
         income = S["income"] / S["n"]

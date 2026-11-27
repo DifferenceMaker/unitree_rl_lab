@@ -8,6 +8,32 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
 
+def episode_boundary_due(env: ManagerBasedRLEnv, key: str) -> bool:
+    """True on the FIRST call at or after each episode boundary (common_step_counter a multiple of max_episode_length), once per
+    boundary per key. Replaces the exact-step test `common_step_counter % max_episode_length == 0` (2026-11-27, s6 seed 7).
+
+    The bug it fixes: Isaac Lab runs the curriculum only on steps where at least one env resets (ManagerBasedRLEnv.step:
+    `if len(reset_env_ids) > 0`). When almost every episode ends by time-out, each env resets at a FIXED phase of the episode, set
+    once by rsl_rl's random initial episode length (init_at_random_ep_len=True). If no env happens to sit on the boundary's phase, the
+    exact-step test is never evaluated on a boundary step and every ladder using it stays at its first level for the whole run.
+    Chance per run (N envs, T steps per episode): (1 - 1/T)^N ~ exp(-N/T) = exp(-8192 / 3000) = 6.5 %. s6 seed 7 (cover and surgical
+    alike) kept enc_ladder at 0.015 and track_std at 0.15 for all 4000 iterations, with no ladder check in its log.
+
+    Wherever an env does reset on the boundary step, this fires on that same step, so a run whose old trigger worked trains exactly
+    as before; otherwise it fires on the first reset after the boundary. `key` keeps separate ladders independent."""
+    T = int(env.max_episode_length)
+    step = int(env.common_step_counter)
+    nxt = getattr(env, "_boundary_next", None)
+    if nxt is None:
+        nxt = env._boundary_next = {}
+    if key not in nxt:
+        nxt[key] = -(-step // T) * T                # the first boundary at or after this ladder's first call
+    if step >= nxt[key]:
+        nxt[key] = (step // T + 1) * T              # the next boundary strictly after this step
+        return True
+    return False
+
+
 def lin_vel_cmd_levels(
     env: ManagerBasedRLEnv,
     env_ids: Sequence[int],
@@ -26,7 +52,7 @@ def lin_vel_cmd_levels(
     reward_term = env.reward_manager.get_term_cfg(reward_term_name)
     reward = torch.mean(env.reward_manager._episode_sums[reward_term_name][env_ids]) / env.max_episode_length_s
 
-    if env.common_step_counter % env.max_episode_length == 0:
+    if episode_boundary_due(env, f"lin_vel_cmd_levels:{reward_term_name}"):
         if reward > reward_term.weight * gate_frac:
             delta_command = torch.tensor([-0.1, 0.1], device=env.device)
             ranges.lin_vel_x = torch.clamp(
@@ -56,7 +82,7 @@ def ang_vel_cmd_levels(
     reward_term = env.reward_manager.get_term_cfg(reward_term_name)
     reward = torch.mean(env.reward_manager._episode_sums[reward_term_name][env_ids]) / env.max_episode_length_s
 
-    if env.common_step_counter % env.max_episode_length == 0:
+    if episode_boundary_due(env, f"ang_vel_cmd_levels:{reward_term_name}"):
         if reward > reward_term.weight * gate_frac:
             delta_command = torch.tensor([-0.1, 0.1], device=env.device)
             ranges.ang_vel_z = torch.clamp(

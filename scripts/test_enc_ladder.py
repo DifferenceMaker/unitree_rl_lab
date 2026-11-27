@@ -20,8 +20,10 @@ import torch
 
 REPO = Path(__file__).resolve().parents[1]
 LOCO = REPO / "source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion"
-spec = importlib.util.spec_from_file_location("lm7m_ladder", LOCO / "mdp/lm7m.py")
-lm7m = importlib.util.module_from_spec(spec); spec.loader.exec_module(lm7m)
+import types
+_pkg = types.ModuleType("mdp_ladder"); _pkg.__path__ = [str(LOCO / "mdp")]; sys.modules["mdp_ladder"] = _pkg   # lm7m imports .curriculums
+spec = importlib.util.spec_from_file_location("mdp_ladder.lm7m", LOCO / "mdp/lm7m.py")                       # (2026-11-27), so load it in a package
+lm7m = importlib.util.module_from_spec(spec); sys.modules[spec.name] = lm7m; spec.loader.exec_module(lm7m)
 ladder = lm7m.encoder_offset_ladder
 
 
@@ -160,9 +162,15 @@ ok([p[1:] for p in promos] == [(0, 1)] and rung[-1] == 1, "vx error x1.31 on run
 rung, promos, bands, log = run(always, lambda it, lv: 0.020 if lv == 0 else 0.0245, iters=2500)
 ok([p[1:] for p in promos] == [(0, 1), (1, 2)], "vx error x1.225 (<= 1.25 x): promoted to 0.015")
 
-# ── 6. a boundary step where no env resets = no check (the function is only called for resetting envs): the promotion slips ────────
+# ── 6. no env on the boundary clock (the function is only called for resetting envs) ───────────────────────────────────────────────
+# Until 2026-11-27 this scenario asserted "no check, no promotion" and priced a miss at 125 it, as if each boundary drew afresh. It does
+# not: with episodes ending by time-out every env keeps its clock, so an empty boundary is empty at EVERY boundary and the ladder
+# never moved for the whole run (s6 seed 7, both bands: 0.015 for 4000 it; P = exp(-8192 / 3000) = 6.5 % per run). The check now runs
+# on the first reset at or after each boundary (curriculums.episode_boundary_due; scripts/test_curriculum_boundary.py).
 rung, promos, bands, log = run(always, flat_q, iters=1500, boundary_env=False)
-ok(not promos, "no env on the boundary clock: no check, no promotion (uniform clocks: P(empty boundary) = exp(-N/3000) = 0.065 per check at 8192 envs, 0.26 at 4096; a miss costs 125 it)")
+ok([p[1:] for p in promos] == [(0, 1), (1, 2)] and all(0 <= p[0] - r <= 125 for p, r in zip(promos, (477, 852))),
+   f"no env on the boundary clock: still climbs 0.010 -> 0.012 -> 0.015, at +{[p[0] for p in promos]} (with an env on it: +477 / +852; "
+   "the check runs on the first reset after the boundary)")
 
 # ── 7. the older waves' rungs through the same function (lm7n_enc_nodecay's parameters, parent 153199): the logged schedule ────────
 P_OLD = dict(PARAMS, levels=M["ENC_LADDER"], nodecay_term="track_err", hold_until_step=(153199 + M["ENC_WARMUP_ITERS"]) * SPI)

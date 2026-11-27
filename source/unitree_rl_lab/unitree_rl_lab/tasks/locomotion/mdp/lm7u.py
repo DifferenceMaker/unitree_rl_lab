@@ -19,6 +19,8 @@ import torch
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils.math import euler_xyz_from_quat, quat_apply, quat_apply_inverse, wrap_to_pi, yaw_quat
 
+from .curriculums import episode_boundary_due
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
@@ -193,7 +195,7 @@ def tracking_std_levels(
         for n in reward_terms:
             rm.get_term_cfg(n).params["std"] = levels[0]
     n_ids = env.num_envs if isinstance(env_ids, slice) else len(env_ids)   # the resume path calls compute(env_ids=None) -> slice
-    if (env._track_std_level < len(levels) - 1 and n_ids > 0 and env.common_step_counter % env.max_episode_length == 0
+    if (env._track_std_level < len(levels) - 1 and n_ids > 0 and episode_boundary_due(env, f"track_std:{gate_term}")
             and env.common_step_counter >= hold_until_step):
         income = torch.mean(rm._episode_sums[gate_term][env_ids]) / env.max_episode_length_s
         if income > rm.get_term_cfg(gate_term).weight * gate_frac:
