@@ -77,7 +77,7 @@ def hand_point_body_velocity(env: "ManagerBasedRLEnv", torso_cfg: SceneEntityCfg
 
 def arm_cmd_speed(env) -> torch.Tensor:
     """(N,) max over the 14 arm joints of |q*(t) - q*(t - dt)| / dt (rad/s), q* = the IK command's joint targets (arm_pose_command). 0 on
-    an env's first two steps after a reset (a reset may move the targets in one jump) and without the command. Computed ONCE per env step
+    an env's first step after a reset (episode_length_buf 1: a reset may move the targets in one jump) and without the command. Computed ONCE per env step
     (cached on common_step_counter), so the reward and its proof line share one previous-target buffer."""
     step = int(env.common_step_counter)
     c = getattr(env, "_bal1_speed", None)
