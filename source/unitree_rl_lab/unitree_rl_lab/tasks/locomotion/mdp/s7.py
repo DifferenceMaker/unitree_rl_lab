@@ -2,7 +2,8 @@
 
 Operator 2026-11-30 (confirmed levers): the three stop levers (a touchdown-placement reward at zero command, the step price, which stance
 target rules at a stop), a roll penalty scaled by the commanded |vy|, the band levers, the pinned-plant training switch, two seeds per
-setting. J = the Exam #4 score (in the fitted plant); every lever names the exam metric that measures it (JOB_VALIDITY 6b).
+setting. J = the Exam #4 score (in the fitted plant); every lever names the exam metric that measures it (JOB_VALIDITY 6b). Added
+2026-11-30 evening: the stand-roll price below and (gene only, no new term) the weight of the parent's track_yaw_l1.
 
   stop_place_reward     per TOUCHDOWN at a zero command (|cmd| < cmd_thr, the observed command: Bible rule 32), per foot
                             r = exp(-|p_foot - p_nominal|^2 / sigma^2) - c
@@ -19,6 +20,15 @@ setting. J = the Exam #4 score (in the fitted plant); every lever names the exam
                         lives, Rule 31), bounded [0, 1]. NEGATIVE weight; 0 = absent.
                         Worked (sigma 0.026 rad = 1.5 deg, v_ref 0.3): vy 0.3, roll 2 deg -> 1 x (1 - exp(-1.33)) = 0.74; vy 0.15 ->
                         0.37; roll 0.5 deg at vy 0.3 -> 0.28.
+  stand_roll_penalty    (2026-11-30, Exam #4 rev 4's stand_roll_deg: the stands' mean |roll| from true upright) the same laplace on the
+                        same pelvis roll, at a ZERO command: p = g x (1 - exp(-|roll| / sigma)), g = 1[|cmd| < cmd_thr] x (1 - clip(|vy_cmd|
+                        / v_ref, 0, 1)) = the zero-command gate (observed, rule 32) times the share vy_roll_penalty does not take: g +
+                        vy_roll_scale <= 1 at every step, so a slew-ramp step (|cmd| < 0.03, vy_cmd 0.02) is priced 0.933 / 0.067, never
+                        twice in full. Roll only: the exam row is roll, and the stand's pitch already has its own target (s5 torso_pitch,
+                        theta0 +1.35 deg nose down), which a pitch price at 0 would fight. NEGATIVE weight; 0 = absent.
+                        Worked (sigma 0.026 rad = 1.49 deg): roll 0.5 deg -> 0.285, 1 deg -> 0.489, 2.65 deg (the parent's n3best stand) ->
+                        0.831; slope 1 / sigma = 38.5 per rad at roll 0, 19.7 at 1 deg, 5.1 at 3 deg (13 % of it at the exam's zero-point
+                        line). At w -2 a 2.65 deg stand costs 1.66 /s, the parent's flat_orientation_l2 (-23.25 sin^2) 0.05 /s.
   feet_width_hold_nominal   stance_anchor 'nominal': feet_width_hold_standing's kernel exp(-(w - w0)^2 / std^2) with w0 FIXED at the
                         nominal stand width (2 x 0.16 = 0.32 m) instead of the width the robot stopped at (env.spawn_feet_width,
                         re-anchored at every stop by reanchor_on_stop): then it agrees with foot_stance_tracking's +-0.16 at a stop.
@@ -41,7 +51,8 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils import configclass
 
 __all__ = ["S7_FEET", "S7_NOMINAL_STAND", "stop_place_kernel", "stop_place_reward", "pelvis_roll", "vy_roll_scale", "vy_roll_penalty",
-           "feet_width_hold_nominal", "coulomb_torque", "CoulombDelayedPDActuator", "CoulombDelayedPDActuatorCfg", "imu_mount_T",
+           "stand_roll_scale", "stand_roll_penalty", "feet_width_hold_nominal", "coulomb_torque", "CoulombDelayedPDActuator",
+           "CoulombDelayedPDActuatorCfg", "imu_mount_T",
            "projected_gravity_imu_mount", "base_ang_vel_imu_mount"]
 
 S7_FEET = ("left_ankle_roll_link", "right_ankle_roll_link")        # explicit order (preserve_order) in the sensor AND the asset cfg
@@ -164,6 +175,45 @@ def vy_roll_penalty(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"), si
               f"(elsewhere {math.degrees(P['absroll_rest'] / max(1, n - ns)):.2f}); penalty mean per step {P['p_sum'] / n:.4f} "
               f"(sigma {math.degrees(sigma):.2f} deg)", flush=True)
         for k in ("n_side", "roll_side", "absroll_side", "absroll_rest", "p_sum"):
+            P[k] = 0
+    return p
+
+
+def stand_roll_scale(cmd: torch.Tensor, cmd_thr: float, v_ref: float) -> torch.Tensor:
+    """g = 1[|cmd| < cmd_thr] x (1 - clip(|vy_cmd| / v_ref, 0, 1)): the zero-command gate (the observed command, rule 32) times the share
+    of the step that vy_roll_penalty does NOT take, so g + vy_roll_scale <= 1 at every step and the two never price one step in full
+    twice. At an exact zero command g = 1; on a slew ramp |cmd| < cmd_thr with vy_cmd 0.02 (v_ref 0.3) g = 0.933, vy_roll 0.067."""
+    st = (torch.linalg.norm(cmd, dim=1) < cmd_thr).float()
+    return st * (1.0 - vy_roll_scale(cmd[:, 1], v_ref))
+
+
+def stand_roll_penalty(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"), sigma: float = 0.026, cmd_thr: float = 0.03,
+                       v_ref: float = 0.3, command_name: str = "base_velocity") -> torch.Tensor:
+    """stand_roll_scale x (1 - exp(-|roll| / sigma)) (module doc), roll = pelvis_roll (the exam's true base roll). NEGATIVE weight.
+    Bounded [0, 1], NaN -> 0."""
+    cmd = env.command_manager.get_command(command_name)
+    g = stand_roll_scale(cmd, cmd_thr, v_ref)
+    roll = pelvis_roll(env.scene[asset_cfg.name].data.projected_gravity_b)
+    p = torch.nan_to_num(g * (1.0 - torch.exp(-roll.abs() / sigma)), nan=0.0, posinf=0.0, neginf=0.0)
+    P = _proof(env, "stand_roll")                                              # Rule 31: the parent's own stand roll, measured
+    P["calls"] += 1
+    st = g > 0.0
+    ar = torch.nan_to_num(roll.abs(), nan=0.0)
+    P["n_st"] = P.get("n_st", 0) + int(st.sum())
+    P["roll_st"] = P.get("roll_st", 0.0) + float(roll[st].sum()) if st.any() else P.get("roll_st", 0.0)
+    P["absroll_st"] = P.get("absroll_st", 0.0) + float(ar[st].sum()) if st.any() else P.get("absroll_st", 0.0)
+    P["over05"] = P.get("over05", 0) + int((st & (ar > math.radians(0.5))).sum())
+    P["over15"] = P.get("over15", 0) + int((st & (ar > math.radians(1.5))).sum())
+    P["p_sum"] = P.get("p_sum", 0.0) + float(p.sum())
+    P["gsum_max"] = max(P.get("gsum_max", 0.0), float((g + vy_roll_scale(cmd[:, 1], v_ref)).max()))
+    if P["calls"] % PROOF_EVERY == 0:
+        ns, n = P["n_st"], PROOF_EVERY * env.num_envs
+        print(f"[s7 stand_roll] {PROOF_EVERY} steps x {env.num_envs} envs: zero command on {ns / n:.2f} of the steps, roll there mean "
+              f"{math.degrees(P['roll_st'] / max(1, ns)):+.2f} deg (+ = right down), |roll| {math.degrees(P['absroll_st'] / max(1, ns)):.2f} deg, "
+              f"|roll| > 0.5 deg on {P['over05'] / max(1, ns):.2f} / > 1.5 deg on {P['over15'] / max(1, ns):.2f} of them; penalty mean per step "
+              f"{P['p_sum'] / n:.4f} (sigma {math.degrees(sigma):.2f} deg); max(stand + vy_roll scale) {P['gsum_max']:.3f} (<= 1: never both in full)",
+              flush=True)
+        for k in ("n_st", "roll_st", "absroll_st", "over05", "over15", "p_sum", "gsum_max"):
             P[k] = 0
     return p
 

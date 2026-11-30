@@ -10,8 +10,17 @@ isaaclab imports. Checks:
      IMU mount: zero mount = identity, an upright body with pitch -0.018 reads g_x = -sin(0.018) (less forward pitch), a body pitched
      forward by 0.018 under that mount reads upright, the gyro is rotated the same way (M^T w).
   5. s7_bands: the centre = the parent's top rung (no ladder), narrowing held at once, widening = one rung from the narrowed table.
+  6. stand_roll_penalty (2026-11-30): 1 - exp(-|roll| / sigma) at a zero command with the module's worked numbers (0.5 / 1 / 2.65 deg),
+     symmetric in the sign, 0 while walking, the slew-ramp share 1 - |vy| / v_ref, NaN -> 0, slope 1 / sigma at roll 0; with vy_roll:
+     the two scales sum to <= 1 on a command grid (= 1 at |cmd| < cmd_thr), so equal weights never price a step more than one full price;
+     the proof line prints.
+  7. the yaw lever (2026-11-30): the REAL lm7u.track_yaw_err_l1 and lm7i.track_ang_vel_z_exp_rel (their source cut out of the files)
+     on synthetic states: the L1's worked numbers at the range ends (a 0.10 command ignored), never paying at a zero command, the kernel's
+     value and slope at the same error (std 0.15 and the ladder's 0.0817), and the L1's slope under the exploration noise measured in
+     the parent's rollouts (sd 0.21 rad/s): erf(e / (sd sqrt 2)) x |w|.
 Usage: python -I scripts/test_s7_terms.py   (any python with torch)   -> "ALL PASS"
 """
+import ast
 import importlib.util
 import io
 import math
@@ -66,6 +75,17 @@ def load():
     spec = importlib.util.spec_from_file_location("s7_bands", PKG / "robots/h1_2/s7_bands.py")
     bands = importlib.util.module_from_spec(spec); spec.loader.exec_module(bands)
     return mod, bands
+
+
+def load_fns(path, names):
+    """the named top-level functions of a module file, cut out of its source and executed alone (the module's own imports are not
+    loadable without Isaac); they see torch and a SceneEntityCfg stub"""
+    tree = ast.parse(path.read_text())
+    body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    assert {n.name for n in body} == set(names), f"{path.name}: {names} not all found"
+    ns = {"torch": torch, "SceneEntityCfg": lambda name, **kw: SimpleNamespace(name=name, **kw)}
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), ns)
+    return [ns[n] for n in names]
 
 
 def quat_x(a):
@@ -189,6 +209,89 @@ def main():
     t, h, r = B.plan(0.045, 0.010)
     check(h[B.AP] == 0.038 and h[".*_knee_joint"] == 0.010 and len(r) == 2 and r[0] == h and r[-1] == t and t[".*_ankle_roll_joint"] == 0.01918,
           f"ap 0.045 / floor 0.010: the rest narrowed at once {h['.*_knee_joint']}, then ONE rung to ap 0.045 (ankle roll {t['.*_ankle_roll_joint']})")
+
+    print("6. stand_roll_penalty")
+    sg, vr, thr = 0.026, 0.3, 0.03
+    rolled = lambda deg: quat_apply_inverse(quat_x(math.radians(deg)).unsqueeze(0), torch.tensor([[0.0, 0.0, -1.0]]))
+    pw = lambda deg: 1 - math.exp(-math.radians(abs(deg)) / sg)
+    check(abs(pw(0.5) - 0.2851) < 1e-3 and abs(pw(1.0) - 0.4889) < 1e-3 and abs(pw(2.65) - 0.8312) < 1e-3,
+          f"the worked numbers: 0.5 deg {pw(0.5):.4f}, 1 deg {pw(1.0):.4f}, 2.65 deg {pw(2.65):.4f} (sigma {math.degrees(sg):.2f} deg)")
+    # env: 0 stand 2.65 deg | 1 stand -1 deg | 2 stand 0.5 deg | 3 walking vx 0.3 at 2.65 | 4 slew ramp vy 0.02 at 2.65 | 5 stand upright |
+    #      6 NaN gravity | 7 a tiny heading turn wz 0.02 (|cmd| < thr) at 1 deg | 8 vy 0.3 at 2.65 (vy_roll's step)
+    gs = torch.cat([rolled(2.65), rolled(-1.0), rolled(0.5), rolled(2.65), rolled(2.65), torch.tensor([[0.0, 0.0, -1.0]]),
+                    torch.tensor([[float("nan"), float("nan"), -1.0]]), rolled(1.0), rolled(2.65)])
+    cmds = torch.zeros(9, 3); cmds[3, 0] = 0.3; cmds[4, 1] = 0.02; cmds[7, 2] = 0.02; cmds[8, 1] = 0.3
+    env = make_env(torch.zeros(9, 2, 2), torch.zeros(9, 2), cmds, g=gs)
+    p = S.stand_roll_penalty(env, SimpleNamespace(name="robot"), sigma=sg, cmd_thr=thr, v_ref=vr)
+    want = [pw(2.65), pw(1.0), pw(0.5), 0.0, pw(2.65) * (1 - 0.02 / vr), 0.0, 0.0, pw(1.0), 0.0]
+    check(all(abs(float(p[i]) - want[i]) < 1e-5 for i in range(9)),
+          f"per env {[round(float(x), 4) for x in p]} == {[round(x, 4) for x in want]} (stand 2.65 / -1 / 0.5 deg, walking 0, slew vy 0.02 "
+          f"x {1 - 0.02 / vr:.3f}, upright 0, NaN 0, tiny turn full, vy 0.3 -> 0)")
+    check(float(p.min()) >= 0.0 and float(p.max()) <= 1.0, "bounded [0, 1]")
+    eps = 1e-4
+    ps = S.stand_roll_penalty(make_env(torch.zeros(1, 2, 2), torch.zeros(1, 2), torch.zeros(1, 3), g=rolled(math.degrees(eps))),
+                              SimpleNamespace(name="robot"), sigma=sg, cmd_thr=thr, v_ref=vr)
+    check(abs(float(ps[0]) / eps - 1 / sg) / (1 / sg) < 0.01, f"laplace slope at roll 0 = 1 / sigma = {1 / sg:.1f} per rad (measured {float(ps[0]) / eps:.1f})")
+    ax = torch.tensor([0.0, 0.005, 0.01, 0.02, 0.029, 0.05, 0.1, 0.3])
+    grid = torch.cartesian_prod(torch.cat([-ax, ax]), torch.cat([-ax, ax]), torch.cat([-ax, ax]))
+    gsum = S.stand_roll_scale(grid, thr, vr) + S.vy_roll_scale(grid[:, 1], vr)
+    st = torch.linalg.norm(grid, dim=1) < thr
+    check(float(gsum.max()) <= 1.0 + 1e-6 and torch.allclose(gsum[st], torch.ones(int(st.sum()))),
+          f"stand + vy_roll scale <= 1 on {len(grid)} commands (max {float(gsum.max()):.4f}), = 1 on the {int(st.sum())} with |cmd| < {thr}")
+    gs2 = rolled(2.65).repeat(len(grid), 1)
+    env = make_env(torch.zeros(len(grid), 2, 2), torch.zeros(len(grid), 2), grid, g=gs2)
+    both = S.stand_roll_penalty(env, SimpleNamespace(name="robot"), sigma=sg, cmd_thr=thr, v_ref=vr) + S.vy_roll_penalty(env, SimpleNamespace(name="robot"), sigma=sg, v_ref=vr)
+    check(float(both.max()) <= pw(2.65) + 1e-6, f"equal weights, same sigma: stand_roll + vy_roll <= one full price {pw(2.65):.4f} at 2.65 deg (max {float(both.max()):.4f})")
+    env = make_env(torch.zeros(4, 2, 2), torch.zeros(4, 2), torch.zeros(4, 3), g=rolled(1.0).repeat(4, 1))
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        for _ in range(S.PROOF_EVERY):
+            S.stand_roll_penalty(env, SimpleNamespace(name="robot"), sigma=sg, cmd_thr=thr, v_ref=vr)
+    out = buf.getvalue()
+    check("[s7 stand_roll]" in out and "zero command on 1.00" in out and "|roll| 1.00 deg" in out and "max(stand + vy_roll scale) 1.000" in out,
+          f"proof line: {out.strip()[:200]}")
+
+    print("7. the yaw lever: track_yaw_err_l1 and the angular kernel")
+    (yaw_l1,) = load_fns(PKG / "mdp/lm7u.py", ["track_yaw_err_l1"])
+    crs, kern = load_fns(PKG / "mdp/lm7i.py", ["cmd_relative_std", "track_ang_vel_z_exp_rel"])
+    kern.__globals__["cmd_relative_std"] = crs
+
+    def yenv(cmd_wz, wz):
+        e = make_env(torch.zeros(len(wz), 2, 2), torch.zeros(len(wz), 2), torch.tensor([[0.0, 0.0, c] for c in cmd_wz]),
+                     w=torch.tensor([[0.0, 0.0, x] for x in wz]))
+        return e
+    e = yaw_l1(yenv([0.10, 0.10, 0.0, 0.0, -0.10], [0.0, 0.10, 0.064, -0.064, 0.0]))
+    check(torch.allclose(e, torch.tensor([0.10, 0.0, 0.064, 0.064, 0.10]), atol=1e-6),
+          f"|wz_cmd - wz| {[round(float(x), 3) for x in e]} (0.10 ignored / tracked / the stand's wobble 0.064 / -0.064 / -0.10 ignored)")
+    W = {"-7.5 (cheap end)": -7.5, "-15 (the parent)": -15.0, "-60 (dear end)": -60.0}
+    check(all(abs(w * float(e[0]) - w * 0.1) < 1e-6 for w in W.values()) and all(w * float(e[2]) <= 0.0 for w in W.values()),
+          "a 0.10 command ignored costs " + ", ".join(f"{k} {abs(w) * 0.1:.2f} /s" for k, w in W.items())
+          + f"; at a zero command it only charges (the stand's 0.064 rad/s wobble: {-15 * 0.064:+.2f} /s at -15), never pays")
+    env = yenv([0.10, 0.10, 0.10], [0.0, 0.08, 0.10])
+    k15 = kern(env, std=0.15, cref=0.0857, fmin=0.25)
+    k08 = kern(env, std=0.0817, cref=0.0857, fmin=0.25)
+    check(abs(float(k15[0]) - math.exp(-0.01 / 0.0225)) < 1e-6 and abs(14 * (1 - float(k15[0])) - 5.02) < 0.01 and abs(14 * (1 - float(k08[0])) - 10.87) < 0.01,
+          f"the kernel (w 14) on a 0.10 command ignored: k {float(k15[0]):.3f} -> costs {14 * (1 - float(k15[0])):.2f} /s at std 0.15, "
+          f"{14 * (1 - float(k08[0])):.2f} /s at the ladder's 0.0817")
+    h = 1e-4
+    def slope(std, wz):
+        a, b = (kern(yenv([0.10], [wz - h]), std=std, cref=0.0857, fmin=0.25), kern(yenv([0.10], [wz + h]), std=std, cref=0.0857, fmin=0.25))
+        return 14 * float(b[0] - a[0]) / (2 * h)
+    s_far, s_near, s_far08 = slope(0.15, 0.0), slope(0.15, 0.08), slope(0.0817, 0.0)
+    check(abs(s_far - 79.8) < 0.5 and abs(s_near - 24.4) < 0.5 and abs(s_far08 - 93.8) < 0.5,
+          f"its slope per rad/s at e 0.10: {s_far:.1f} (std 0.15), {s_far08:.1f} (0.0817); at e 0.02: {s_near:.1f} -- the L1's is |w| "
+          f"(15 at the parent) at every e, the kernel's -> 0 as e -> 0")
+    torch.manual_seed(0)
+    sd, mu, n, hh = 0.21, 0.054, 1_000_000, 1e-3
+    z = sd * torch.randn(n)
+
+    def noisy(mean_wz):                                                    # the real term on n envs whose yaw rate = mean + the noise
+        return yaw_l1(make_env(torch.zeros(1, 2, 2).expand(n, 2, 2), torch.zeros(1, 2).expand(n, 2), torch.tensor([[0.0, 0.0, 0.10]]).expand(n, 3),
+                               w=torch.stack([torch.zeros(n), torch.zeros(n), mean_wz + z], dim=1))).double().mean()
+    eff = float(noisy(0.10 - mu - hh) - noisy(0.10 - mu + hh)) / (2 * hh)
+    check(abs(eff - math.erf(mu / (sd * math.sqrt(2)))) < 0.01 and abs(eff - 0.20) < 0.02,
+          f"under the exploration noise (yaw rate sd {sd} rad/s, the parent's rollouts) the L1's slope at a {mu} rad/s mean error is "
+          f"{eff:.3f} x |w| (erf {math.erf(mu / (sd * math.sqrt(2))):.3f}): {15 * eff:.1f} at -15, {60 * eff:.1f} at -60 per rad/s")
     print("ALL PASS" if not FAILS else f"FAILED: {len(FAILS)}")
     return 1 if FAILS else 0
 

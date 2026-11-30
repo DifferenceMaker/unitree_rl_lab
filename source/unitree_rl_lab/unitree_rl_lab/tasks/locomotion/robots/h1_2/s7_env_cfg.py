@@ -20,9 +20,19 @@ LEVERS (all keywords; the default = the parent's env):
   plant_pin          "stock" (the parent) | "pinned" = gene_plant_pin: what the plant fits agree on AND Isaac can express -- command delay
                      2 physics steps (10 ms; plant H 9.0 ms, n3 10.4 ms), hip Coulomb friction 2 Nm (H / n3 fric_hip 1.98), torso_link
                      CoM +1.4 cm forward (H 1.32, n3 1.47 cm), torso IMU pitch -0.018 rad (H -0.0185, n3 -0.0176)
-Design constants (job.fixed in the space, stated in every job; NOT levers): stop_place_sigma, stop_place_c, vy_roll_sigma, vy_roll_vref.
+  yaw_l1_w           (added 2026-11-30 evening) rewards.track_yaw_l1.weight = the parent's LINEAR yaw-rate price |wz_cmd - wz|
+                     (lm7u.track_yaw_err_l1, ungated, <= 0; the parent's -15.0, s3's strong bound). Its slope is |w| at every error size,
+                     where the angular kernel's slope vanishes at e -> 0: a 0.10 rad/s turn command ignored costs 0.10 |w| /s (1.5 at -15).
+                     Under the rollouts' exploration noise (yaw rate sd 0.21 rad/s, measured on the parent) its slope at the dead zone's
+                     mean error 0.054 rad/s is erf(0.054 / (0.21 sqrt 2)) |w| = 0.20 |w| (test_s7_terms 7)
+  stand_roll_w       (added 2026-11-30 evening) NEW rewards.stand_roll (mdp.s7.stand_roll_penalty, weight <= 0; 0 = absent): at a zero
+                     command 1 - exp(-|roll| / sigma), gated 1[|cmd| < 0.03] x (1 - clip(|vy_cmd| / v_ref, 0, 1)) so that with vy_roll the
+                     two scales sum to <= 1 at every step (v_ref = vy_roll_vref)
+Design constants (job.fixed in the space, stated in every job; NOT levers): stop_place_sigma, stop_place_c, vy_roll_sigma, vy_roll_vref,
+stand_roll_sigma.
 """
 import dataclasses
+import math
 
 from isaaclab.actuators import IdealPDActuator
 from isaaclab.managers import EventTermCfg as EventTerm
@@ -46,6 +56,11 @@ STOP_PLACE_C = 1.0                            # OPEN: r = k - c. c = 1 makes the
                                               # which forces the step price far outside its parent's -1.49 at a grip-sized w (S7_DESIGN 3.1)
 VY_ROLL_SIGMA = 0.026                         # rad (1.5 deg) -- OPEN: the laplace width; the exam's allowance for vy roll was 1.5 deg
 VY_ROLL_VREF = 0.3                            # m/s -- the training box's |vy| top (commands.base_velocity.ranges.lin_vel_y +-0.3)
+YAW_L1_W0 = -15.0                             # rewards.track_yaw_l1.weight in the parent's env.yaml (asserted underneath)
+STAND_ROLL_SIGMA = 0.026                      # rad (1.49 deg) -- OPEN: vy_roll's width (one family). Rule 31, MEASURED on the parent (Isaac probe
+                                              # 2026-11-30, zero command, pushes off, 96 envs): |roll| 0.58-0.60 deg per step (mean and noisy actor)
+                                              # -> E[p] 0.29-0.30; 13 % of the slope at 0 is left at 3 deg (the exam row's zero-point line)
+STAND_CMD_THR = 0.03                          # the line's standing gate (upright_bonus thr, the stand terms' cmd_thr)
 PIN = dict(delay_steps=2, hip_coulomb_nm=2.0, hip_coulomb_va=0.1, torso_com_dx=0.014, imu_roll=0.0, imu_pitch=-0.018)   # OPEN: the pin
 HIP_GROUPS = ("hip_yaw", "hip_pitch_roll")    # UNITREE_H1_2_CFG actuator groups of the six hip joints
 
@@ -106,6 +121,30 @@ def gene_vy_roll(cfg, weight: float, sigma: float = VY_ROLL_SIGMA, v_ref: float 
     print(f"[s7] rewards.vy_roll: w {float(weight):g}, sigma {float(sigma):g} rad, v_ref {float(v_ref):g} m/s", flush=True)
 
 
+def gene_yaw_l1(cfg, weight: float):
+    """rewards.track_yaw_l1.weight: the parent's linear yaw-rate price |wz_cmd - wz| (lm7u.track_yaw_err_l1, ungated, never pays)"""
+    t = cfg.rewards.track_yaw_l1
+    assert t.func is mdp.track_yaw_err_l1 and t.weight == YAW_L1_W0, \
+        f"[s7] track_yaw_l1 = track_yaw_err_l1 at {YAW_L1_W0} underneath, got {getattr(t.func, '__name__', t.func)} at {t.weight}"
+    assert float(weight) < 0.0, f"[s7] yaw_l1_w is a price (< 0), got {weight}"
+    t.weight = float(weight)
+    print(f"[s7] rewards.track_yaw_l1: w {YAW_L1_W0:g} -> {float(weight):g} (a 0.10 rad/s turn command ignored costs {0.1 * abs(float(weight)):.2f} /s, "
+          f"the parent {0.1 * abs(YAW_L1_W0):.2f})", flush=True)
+
+
+def gene_stand_roll(cfg, weight: float, sigma: float = STAND_ROLL_SIGMA, v_ref: float = VY_ROLL_VREF):
+    R = cfg.rewards
+    assert getattr(R, "stand_roll", None) is None, "[s7] rewards.stand_roll already exists"
+    assert float(weight) < 0.0 and 0.002 <= float(sigma) <= 0.2 and 0.05 <= float(v_ref) <= 1.0, f"[s7] stand_roll w {weight} < 0, sigma {sigma}, v_ref {v_ref}"
+    assert R.upright_bonus.params["thr"] == STAND_CMD_THR, f"[s7] the stand gate {STAND_CMD_THR} = upright_bonus's thr underneath"
+    R.stand_roll = RewTerm(func=mdp.stand_roll_penalty, weight=float(weight),
+                           params={"asset_cfg": SceneEntityCfg("robot"), "sigma": float(sigma), "cmd_thr": STAND_CMD_THR, "v_ref": float(v_ref),
+                                   "command_name": "base_velocity"})
+    p = 1.0 - math.exp(-math.radians(2.65) / float(sigma))
+    print(f"[s7] rewards.stand_roll: w {float(weight):g}, sigma {float(sigma):g} rad, gate |cmd| < {STAND_CMD_THR} x (1 - |vy_cmd| / {float(v_ref):g}) "
+          f"(a 2.65 deg stand costs {abs(float(weight)) * p:.2f} /s)", flush=True)
+
+
 def gene_s7_band(cfg, ap_top=None, floor=None):
     """the band genes (s7_bands.plan): nothing moves -> the parent's held top rung; narrowing -> the table held; widening -> the narrowed
     table at iteration 0 + lm7t's per-joint ladder to the target, timed from the parent's pick"""
@@ -154,7 +193,7 @@ def gene_plant_pin(cfg, delay_steps: int = PIN["delay_steps"], hip_coulomb_nm: f
 
 def study_s7(cfg, stop_place_w=0.0, feet_step_price_w=None, stance_anchor="hold", vy_roll_w=0.0, enc_ap_top=None, enc_floor=None,
              plant_pin="stock", stop_place_sigma=STOP_PLACE_SIGMA, stop_place_c=STOP_PLACE_C, vy_roll_sigma=VY_ROLL_SIGMA,
-             vy_roll_vref=VY_ROLL_VREF):
+             vy_roll_vref=VY_ROLL_VREF, yaw_l1_w=None, stand_roll_w=0.0, stand_roll_sigma=STAND_ROLL_SIGMA):
     """the parent's env (s6_seed_cover, its top rung held) + the s7 levers. Every lever at its default = the parent's env (up to the held
     rung, see the module docstring)."""
     assert stance_anchor in ("hold", "nominal") and plant_pin in ("stock", "pinned"), f"[s7] stance_anchor {stance_anchor!r}, plant_pin {plant_pin!r}"
@@ -167,6 +206,10 @@ def study_s7(cfg, stop_place_w=0.0, feet_step_price_w=None, stance_anchor="hold"
         gene_stop_place(cfg, stop_place_w, stop_place_sigma, stop_place_c)
     if float(vy_roll_w) != 0.0:
         gene_vy_roll(cfg, vy_roll_w, vy_roll_sigma, vy_roll_vref)
+    if yaw_l1_w is not None and float(yaw_l1_w) != YAW_L1_W0:
+        gene_yaw_l1(cfg, yaw_l1_w)
+    if float(stand_roll_w) != 0.0:
+        gene_stand_roll(cfg, stand_roll_w, stand_roll_sigma, vy_roll_vref)   # the SAME v_ref as vy_roll: their scales sum to <= 1
     gene_s7_band(cfg, enc_ap_top, enc_floor)
     if plant_pin == "pinned":
         gene_plant_pin(cfg)
