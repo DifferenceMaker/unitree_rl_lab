@@ -33,13 +33,14 @@ assert PARENT_TABLE[AP] == 0.038 and PARENT_TABLE[HR] == 0.025 and all(PARENT_TA
 
 
 def table(ap_top=None, floor=None) -> dict:
-    """the s7 target table {RESID pattern: half-width}: ankle pitch ap_top, hip roll HR_TOP, the rest max(k r_j, floor), k = ap_top / r_ap;
+    """the s7 target table {RESID pattern: half-width}: ankle pitch ap_top, hip roll max(HR_TOP, floor) (2026-11-30: with the floor range
+    reaching 0.030 a fixed 0.025 would have made hip roll the NARROWEST joint; unchanged for every floor <= 0.025), the rest max(k r_j, floor), k = ap_top / r_ap;
     a gene at None = the parent's (ap 0.038, floor 0.020) -> table() == PARENT_TABLE"""
     ap = PARENT_TABLE[AP] if ap_top is None else float(ap_top)
     fl = 0.020 if floor is None else float(floor)
     assert 0.0 < ap < 0.05 and 0.0 < fl <= 0.03, f"[s7_bands] ap_top {ap} / floor {fl}"
     k = ap / RESID[AP]
-    out = {j: (ap if j == AP else HR_TOP if j == HR else max(k * r, fl)) for j, r in RESID.items()}
+    out = {j: (ap if j == AP else max(HR_TOP, fl) if j == HR else max(k * r, fl)) for j, r in RESID.items()}   # hip roll never below the floor
     return {j: round(v, 6) for j, v in out.items()}
 
 
