@@ -48,7 +48,10 @@ whole file before a `study.py create | enqueue | autopilot .. on | watch` comman
 ## E. Launch gate
 19. The explicit green light for THIS study, recorded with its words and time (the autopilot runs on it; a new study, a re-space or a
     new host needs a new word).
-20. Watcher as a systemd user service: `systemd-run --user --unit study_watch_<name> ... study.py watch <name> --interval 300`. From then
+20. Watcher as a systemd user service: `systemd-run --user --unit study_watch_<name> --setenv=PATH="$PATH" ... study.py watch <name>
+    --interval 300`. The PATH matters (2026-12-01): a user service gets a bare PATH whose `python3` is /usr/bin/python3 without numpy,
+    so every plant exam the watcher starts dies at `balance_exam_plant.py` (s7 trial 9, 00:10) although the same exam passes from a
+    shell. Check: `tr '\0' '\n' < /proc/<watcher pid>/environ | grep ^PATH` names the python the anchor exam ran with. From then
     on nothing is committed, staged, stashed or switched in the aspired-isaac-lab main checkout (the watcher pushes it every pass).
 21. ENQUEUED recorded: time, trial -> host, queue state, in the design doc (after the watcher stops if it cannot be committed),
     memory and the session log.
