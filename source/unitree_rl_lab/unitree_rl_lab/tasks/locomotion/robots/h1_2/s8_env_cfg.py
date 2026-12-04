@@ -14,7 +14,9 @@ REWARD / POSTURE LEVERS (S8_DESIGN 5; default = the parent's value, the term unt
   lin_cref         track_lin_vel_xy cref (the command-relative kernel band)                     parent 0.1005
   ang_cref         track_ang_vel_z cref                                                         parent 0.0857
   lin_l1_w         NEW rewards.track_lin_l1 = lm7u.track_lin_err_l1 |v_xy,cmd - v_xy| (< 0)      parent absent (0)
-  pose_std         standing_pose std (rad)                                                      parent 0.8
+  pose_legs_w      NEW rewards.standing_pose_legs = mdp.s8.standing_pose_legs_bonus (> 0): the legs + torso  parent absent (0)
+                   near their defaults at a ZERO command, std 0.15 (replaces the lever pose_std of 2026-12-04: the parent's
+                   standing_pose sums over all 27 joints, arms included, and is dead when sharpened -- mdp/s8.py)
   torso_dev_w      joint_deviation_torso weight (L1, < 0)                                       parent -0.75
   stance_anchor    s7's categorical, passed to study_s7                                         parent "hold"
 
@@ -59,7 +61,7 @@ S7_OF_PARENT = dict(stop_place_w=46.0521, feet_step_price_w=-3.4692, vy_roll_w=-
                     enc_ap_top=0.0323, enc_floor=0.0232, stop_place_sigma=0.04, stop_place_c=1.0, vy_roll_sigma=0.026, vy_roll_vref=0.3,
                     stand_roll_sigma=0.026)                       # = milestone_checkpoints/s7_t27_a_2026-12-02/overrides.json (+ plant_pin stock)
 P0 = dict(walk_nominal_y=0.10, width_target=0.30, width_std=0.06, near_walk=0.24, lin_cref=0.1005, ang_cref=0.0857, lin_l1_w=0.0,
-          pose_std=0.8, torso_dev_w=-0.75)                         # the parent's env.yaml values (each asserted underneath before a move)
+          pose_legs_w=0.0, torso_dev_w=-0.75)                         # the parent's env.yaml values (each asserted underneath before a move)
 LEG_GROUPS = ("hip_yaw", "hip_pitch_roll", "knee", "ankle_pitch", "ankle_roll")   # UNITREE_H1_2 actuator groups of the 12 leg joints
 
 
@@ -94,6 +96,23 @@ def gene_lin_l1(cfg, weight: float):
     R.track_lin_l1 = RewTerm(func=mdp.track_lin_err_l1, weight=float(weight), params={"command_name": "base_velocity"})
     print(f"[s8] lin_l1_w: NEW rewards.track_lin_l1 = |v_xy,cmd - v_xy| at w {float(weight):g} (a 0.05 m/s crab costs "
           f"{0.05 * abs(float(weight)):.2f} /s)", flush=True)
+
+
+POSE_LEGS_STD = 0.15                                               # rad: the kernel earns ~0.45 at the parent's rest (mdp/s8.py)
+POSE_LEGS_JOINTS = [".*_hip_.*_joint", ".*_knee_joint", ".*_ankle_.*_joint", "torso_joint"]   # = stance_bonus_legs_torso's joints
+
+
+def gene_pose_legs(cfg, weight: float):
+    R = cfg.rewards
+    assert getattr(R, "standing_pose_legs", None) is None, "[s8] rewards.standing_pose_legs absent on the parent"
+    assert list(R.stance_bonus_legs_torso.params["asset_cfg"].joint_names) == POSE_LEGS_JOINTS, "[s8] the legs + torso joint set underneath"
+    assert _same(R.standing_pose.params["cmd_thr"], 0.03), "[s8] the parent's standing gate 0.03 underneath"
+    assert 0.0 < float(weight) <= 20.0, f"[s8] pose_legs_w is an income in (0, 20], got {weight}"
+    R.standing_pose_legs = RewTerm(func=mdp.standing_pose_legs_bonus, weight=float(weight),
+                                   params={"std": POSE_LEGS_STD, "asset_cfg": SceneEntityCfg("robot", joint_names=list(POSE_LEGS_JOINTS)),
+                                           "command_name": "base_velocity", "cmd_thr": 0.03})
+    print(f"[s8] pose_legs_w: NEW rewards.standing_pose_legs = exp(-sum_legs+torso (q - q0)^2 / {POSE_LEGS_STD}^2) at a zero command, "
+          f"w {float(weight):g} (a stand 0.018 rad^2 off earns {float(weight) * 0.45:.2f} /s while standing)", flush=True)
 
 
 def gene_torso_dev(cfg, weight: float):
@@ -197,7 +216,7 @@ def gene_dr_misc(cfg, s: float):
 
 
 def study_s8(cfg, walk_nominal_y=P0["walk_nominal_y"], width_target=P0["width_target"], width_std=P0["width_std"], near_walk=P0["near_walk"],
-             lin_cref=P0["lin_cref"], ang_cref=P0["ang_cref"], lin_l1_w=P0["lin_l1_w"], pose_std=P0["pose_std"], torso_dev_w=P0["torso_dev_w"],
+             lin_cref=P0["lin_cref"], ang_cref=P0["ang_cref"], lin_l1_w=P0["lin_l1_w"], pose_legs_w=P0["pose_legs_w"], torso_dev_w=P0["torso_dev_w"],
              stance_anchor="hold", dr_gain=0.0, dr_fric=0.0, dr_delay=0.0, dr_com=0.0, dr_enc_ankle=0.0, dr_misc=0.0,
              stop_place_w=S7_OF_PARENT["stop_place_w"], feet_step_price_w=S7_OF_PARENT["feet_step_price_w"], vy_roll_w=S7_OF_PARENT["vy_roll_w"],
              yaw_l1_w=S7_OF_PARENT["yaw_l1_w"], stand_roll_w=S7_OF_PARENT["stand_roll_w"], enc_ap_top=S7_OF_PARENT["enc_ap_top"],
@@ -232,8 +251,8 @@ def study_s8(cfg, walk_nominal_y=P0["walk_nominal_y"], width_target=P0["width_ta
         _param(cfg, "track_ang_vel_z", "cref", ang_cref, P0["ang_cref"], 0.05, 0.30, "ang_cref", "rad/s")
     if float(lin_l1_w) != 0.0:
         gene_lin_l1(cfg, lin_l1_w)
-    if not _same(pose_std, P0["pose_std"]):
-        _param(cfg, "standing_pose", "std", pose_std, P0["pose_std"], 0.05, 1.0, "pose_std", "rad")
+    if float(pose_legs_w) != 0.0:
+        gene_pose_legs(cfg, pose_legs_w)
     if not _same(torso_dev_w, P0["torso_dev_w"]):
         gene_torso_dev(cfg, torso_dev_w)
     # plant DR levers

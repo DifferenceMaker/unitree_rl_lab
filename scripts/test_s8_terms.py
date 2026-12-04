@@ -266,6 +266,26 @@ def main():
     print(f"  sum b^2: parent {R.sum_b2(B7.plan(0.0323, 0.0232)[0]) * 1e3:.2f}e-3, s 0.5 {R.sum_b2(R.enc_plan(0.5, 0.0323, 0.0232)[0]) * 1e3:.2f}e-3, "
           f"s 1 {R.sum_b2(R.enc_plan(1, 0.0323, 0.0232)[0]) * 1e3:.2f}e-3 (enc03 broke training at 11.7e-3)")
 
+    print("6. the legs + torso standing kernel (lever pose_legs_w)")
+    n, legs = 5, [0, 1, 2, 3]                                   # 6 joints: four "legs + torso", two "arms"
+    q0 = torch.zeros(n, 6); q = torch.zeros(n, 6)
+    q[1, 0] = 0.15                                              # one leg joint 0.15 rad off: exp(-0.0225 / 0.0225) = 0.368
+    q[2, 4] = 1.0                                               # an ARM joint 1 rad off: must not count
+    q[3, 1] = 0.15; q[4, 0] = 0.15
+    cmd = torch.zeros(n, 3); cmd[3, 0] = 0.05; cmd[4, 0] = 0.03  # env 3 is commanded (gate off), env 4 sits on the threshold (still standing)
+    env = SimpleNamespace(scene={"robot": SimpleNamespace(data=SimpleNamespace(joint_pos=q, default_joint_pos=q0))},
+                          command_manager=SimpleNamespace(get_command=lambda name: cmd))
+    r = S.standing_pose_legs_bonus(env, std=0.15, asset_cfg=SimpleNamespace(name="robot", joint_ids=legs), cmd_thr=0.03)
+    e1 = math.exp(-1.0)
+    check(abs(float(r[0]) - 1.0) < 1e-6 and abs(float(r[1]) - e1) < 1e-6, f"at the default 1.0; one leg joint one std off exp(-1) = {float(r[1]):.4f}")
+    check(abs(float(r[2]) - 1.0) < 1e-6, "an arm joint 1 rad off does not count (the parent's standing_pose would earn exp(-1 / 0.64) = 0.21)")
+    check(float(r[3]) == 0.0 and abs(float(r[4]) - e1) < 1e-6, "paid at |cmd| <= 0.03 only: a 0.05 m/s command earns 0, the threshold itself still earns")
+    q.requires_grad_(True)
+    S.standing_pose_legs_bonus(env, std=0.15, asset_cfg=SimpleNamespace(name="robot", joint_ids=legs))[1].backward()
+    g = q.grad[1]
+    check(abs(float(g[0]) + 2 * 0.15 / 0.0225 * e1) < 1e-4 and float(g[4]) == 0.0,
+          f"slope toward the default on the off joint {float(g[0]):.2f} per rad (= -2 e / std^2 x r), none on an arm joint")
+
     print("\nALL PASS" if not FAILS else f"\n{len(FAILS)} FAIL: {FAILS}")
     sys.exit(1 if FAILS else 0)
 

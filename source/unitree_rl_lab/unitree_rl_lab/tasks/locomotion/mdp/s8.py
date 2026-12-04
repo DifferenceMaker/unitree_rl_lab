@@ -53,7 +53,8 @@ from isaaclab.utils import configclass
 
 __all__ = ["S8PlantActuator", "S8PlantActuatorCfg", "s8_randomize_motor_gain", "s8_randomize_coulomb", "s8_randomize_delay",
            "s8_randomize_torso_com_mass", "s8_randomize_leg_armature", "s8_randomize_imu_mount", "imu_mount_buffer",
-           "imu_mount_apply", "projected_gravity_imu_mount_env", "base_ang_vel_imu_mount_env", "s8_live_stats"]
+           "imu_mount_apply", "projected_gravity_imu_mount_env", "base_ang_vel_imu_mount_env", "s8_live_stats",
+           "standing_pose_legs_bonus"]
 
 PROOF_EVERY = 500
 
@@ -380,3 +381,21 @@ def s8_live_stats(env, asset_name: str = "robot") -> dict:
     out["coms"] = asset.root_physx_view.get_coms().clone()
     out["masses"] = asset.root_physx_view.get_masses().clone()
     return out
+
+
+def standing_pose_legs_bonus(env, std: float, asset_cfg: SceneEntityCfg, command_name: str = "base_velocity", cmd_thr: float = 0.03) -> torch.Tensor:
+    """the default stance FOLLOWED at rest (s8 lever pose_legs_w, 2026-12-05): exp(-sum_j (q_j - q_j0)^2 / std^2) over the joints of
+    asset_cfg (the 12 leg joints + the torso), paid only at a zero command (|cmd| <= cmd_thr, an observation: the gate is observable).
+
+    Why a new term: the parent's standing_pose (rewards.standing_pose_bonus) sums over ALL 27 joints, and the 14 arm joints sit far from
+    their defaults (the arm workspace commands), so its error is ~0.3 rad^2: at its std 0.8 it earns ~0.6 with a slope of 1 per rad^2,
+    and sharpened to std 0.10 it earns exp(-0.3 / 0.01) = 1e-13 (measured 0.0000 in the 300-iteration smoke of 2026-12-05): a dead
+    kernel at one end, a flat one at the other. Over the legs + torso alone the rest error is ~0.01-0.02 rad^2 (stock quiet leg: 1.2
+    deg rms on 12 joints + a 4 deg torso = 0.010; in training with pushes and encoder offsets ~0.018, from stance_bonus_legs_torso's
+    income), so at std 0.15 the kernel earns exp(-0.018 / 0.0225) = 0.45 with a slope of 20 per rad^2: alive where the robot stands.
+    The gate keeps it off every commanded step (no standing subsidy at a small command; the ungated twin stance_bonus_legs_torso stays
+    at the parent's 0.75)."""
+    asset = env.scene[asset_cfg.name]
+    d = asset.data.joint_pos[:, asset_cfg.joint_ids] - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
+    cmd = torch.linalg.norm(env.command_manager.get_command(command_name), dim=1)
+    return torch.exp(-torch.sum(d * d, dim=-1) / (std * std)) * (cmd <= cmd_thr).float()
