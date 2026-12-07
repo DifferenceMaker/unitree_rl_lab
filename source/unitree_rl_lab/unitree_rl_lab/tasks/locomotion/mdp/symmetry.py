@@ -111,41 +111,47 @@ def _build(env) -> dict:
         torch.tensor(sign_a, device=env.device),
     )
 
-    # one flat (perm, sign) per obs group, assembled term-by-term
+    # one flat (perm, sign) per obs group, assembled term-by-term. OBSERVATION HISTORY (2026-12-07): a term with history_length
+    # H > 1 is a flattened block of H frames, oldest first (Isaac Lab CircularBuffer.buffer -> reshape(num_envs, -1)); a mirror is
+    # a per-frame map, so the one-frame (perm, sign) is repeated for every frame of the block. H <= 1 (no history) = one frame at
+    # offset 0 = exactly the indices this function built before.
     for group in env.observation_manager.active_terms.keys():
         names = env.observation_manager.active_terms[group]
         dims = [int(torch.prod(torch.tensor(d))) for d in env.observation_manager.group_obs_term_dim[group]]
+        cfgs = env.observation_manager._group_obs_term_cfgs[group]
         perm: list[int] = []
         sign: list[float] = []
         off = 0
-        for name, dim in zip(names, dims):
+        for name, dim, tcfg in zip(names, dims, cfgs):
             if name not in _TERM_KIND:
                 raise RuntimeError(
                     f"[symmetry] obs term '{group}/{name}' has no mirror rule — "
                     "this trunk is not what the mirror map was written for"
                 )
+            h = max(1, int(getattr(tcfg, "history_length", 0) or 0))
+            assert h == 1 or tcfg.flatten_history_dim, f"{group}/{name}: history {h} must be flattened to be mirrored"
+            assert dim % h == 0, f"{group}/{name}: width {dim} is not {h} frames"
+            d = dim // h                     # one frame's width
             kind, arg = _TERM_KIND[name]
             if kind == "signs":
-                assert dim == 3, f"{name}: expected dim 3, got {dim}"
-                perm += [off, off + 1, off + 2]
-                sign += list(arg)
+                assert d == 3, f"{name}: expected dim 3, got {d}"
+                fp, fs = [0, 1, 2], list(arg)
             elif kind == "pair":
-                assert dim == 2, f"{name}: expected a (left, right) pair, got dim {dim}"
-                perm += [off + 1, off]
-                sign += [1.0, 1.0]
+                assert d == 2, f"{name}: expected a (left, right) pair, got dim {d}"
+                fp, fs = [1, 0], [1.0, 1.0]
             elif kind == "signsn":
-                assert dim == len(arg), f"{name}: expected dim {len(arg)}, got {dim}"
-                perm += [off + k for k in range(dim)]
-                sign += list(arg)
+                assert d == len(arg), f"{name}: expected dim {len(arg)}, got {d}"
+                fp, fs = list(range(d)), list(arg)
             elif kind == "clock":
-                assert dim == 2, f"{name}: expected (sin, cos), got dim {dim}"
-                perm += [off, off + 1]
-                sign += [-1.0, -1.0]
+                assert d == 2, f"{name}: expected (sin, cos), got dim {d}"
+                fp, fs = [0, 1], [-1.0, -1.0]
             else:
                 p, s = (perm_o, sign_o) if kind == "joints_obs" else (perm_a, sign_a)
-                assert dim == len(p), f"{name}: dim {dim} != joint map {len(p)}"
-                perm += [off + k for k in p]
-                sign += s
+                assert d == len(p), f"{name}: dim {d} != joint map {len(p)}"
+                fp, fs = list(p), list(s)
+            for f in range(h):               # frame f of the block starts at off + f d
+                perm += [off + f * d + k for k in fp]
+                sign += fs
             off += dim
         maps[group] = (
             torch.tensor(perm, dtype=torch.long, device=env.device),
