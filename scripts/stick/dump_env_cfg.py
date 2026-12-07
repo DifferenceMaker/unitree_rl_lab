@@ -42,6 +42,8 @@ import unitree_rl_lab.tasks  # noqa: E402,F401
 
 print(f"[dump_env_cfg] unitree_rl_lab from {list(unitree_rl_lab.__path__)}", flush=True)
 cfg = load_cfg_from_registry(args.task, "env_cfg_entry_point")
+if args.edit:
+    os.unlink(path)                                       # the job json is read in the cfg's __post_init__: no longer needed
 os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
 dump_yaml(args.out, cfg)
 print(f"[dump_env_cfg] {args.task} ({len(args.edit)} edit line(s)) -> {args.out}", flush=True)
