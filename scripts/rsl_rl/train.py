@@ -175,13 +175,13 @@ def _safe_resume(runner, resume_path):
     space changes), falls back to loading only the model weights and
     skipping optimizer state — fresh Adam will be re-initialized.
 
-    Returns None. Raises if model weights themselves can't be loaded.
+    Returns the checkpoint's rsl_rl `infos` (None when it carries none; the ADR state lives there, mdp/adr.py).
+    Raises if model weights themselves can't be loaded.
     """
     import torch
 
     try:
-        runner.load(resume_path)
-        return
+        return runner.load(resume_path)
     except (RuntimeError, ValueError, KeyError) as e:
         msg = str(e)
         is_optimizer_issue = (
@@ -212,6 +212,7 @@ def _safe_resume(runner, resume_path):
         runner.current_learning_iteration = ckpt["iter"]
         print(f"[INFO]: Resuming from iteration {ckpt['iter']}.")
     print(f"[INFO]: Optimizer state SKIPPED (will re-initialize on first step).")
+    return ckpt.get("infos")
 
 def _apply_curriculum_offset(env, runner, agent_cfg, args_cli):
     """Resume every curriculum term at the parent's level (p14e).
@@ -253,7 +254,10 @@ def _apply_curriculum_offset(env, runner, agent_cfg, args_cli):
         try:
             log = base.extras.setdefault("log", {})
             for k, v in st.items():
-                log[f"Curriculum/{k}"] = v
+                if isinstance(v, dict):     # a dict state (mdp.adr.adr_gate) = one key per entry, as CurriculumManager.reset logs it:
+                    log.update({f"Curriculum/{k}/{kk}": vv for kk, vv in v.items()})   # a dict value crashes rsl_rl's logger
+                else:
+                    log[f"Curriculum/{k}"] = v
         except Exception as e:  # cosmetic only -- never fail a run over the log line
             print(f"[WARN]: resume_curriculum: could not pre-fill extras['log'] ({e})")
     print(f"[INFO]: resume_curriculum: common_step_counter {before} -> {offset} "
@@ -381,10 +385,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # write git state to logs
     runner.add_git_repo_to_log(__file__)
     # load the checkpoint
+    resume_infos, resumed = None, False
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         # load previously trained model with fallback for architecture changes
-        _safe_resume(runner, resume_path)
+        resume_infos, resumed = _safe_resume(runner, resume_path), True
         if args_cli.reinit_critic:
             from unitree_rl_lab.tasks.locomotion.agents.guarded_ppo import reinit_critic
             reinit_critic(runner.alg)
@@ -394,6 +399,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     elif args_cli.resume_curriculum or args_cli.curriculum_step_offset is not None or args_cli.reinit_critic:
         print("[WARN]: --resume_curriculum / --reinit_critic given without a warmstart (no --resume) -- ignored.")
     _apply_critic_warmup(runner, int(args_cli.critic_warmup_iters))
+    # ADR (mdp/adr.py, 2026-12-07): restore its state from the resumed checkpoint's infos (none / a non-ADR parent -> adr_init) and
+    # carry it into every checkpoint this run saves. Returns None and changes nothing on an env without ADR.
+    from unitree_rl_lab.tasks.locomotion.mdp import adr as adr_mdp
+    adr_mdp.attach_to_runner(env.unwrapped, runner, resume_infos, resumed)
 
     # dump the configuration into log-directory
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
