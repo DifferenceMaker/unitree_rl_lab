@@ -1,0 +1,128 @@
+"""ADR gene (2026-12-07): automatic domain randomisation of the plant on top of the s8 / stick genes. A NEW cfg variant, default OFF:
+nothing calls it unless a job does, and study_s8_adr(cfg, adr=False, **kw) IS study_s8_stick(cfg, **kw) (proof: the lineage dumps of
+scripts/stick/dump_env_cfg.py, byte-identical env.yaml). The mechanism: mdp/adr.py + mdp/adr_state.py; the ranges: adr_ranges.py.
+
+    study_s8_adr(cfg)                                  ADR over all five groups (stick, gain, delay, com, misc) from w = 0, the s8 parent's
+                                                       rewards; the encoder band keeps its own ladder (s8's dr_enc_ankle)
+    study_s8_adr(cfg, adr_groups=("stick", "delay"), adr_init={"stick": 0.2})
+    study_s8_adr(cfg, adr_ranges={"delay": {"centre_ms": 8.0}}, dr_enc_ankle=0.5, lin_l1_w=-5.0)   any study_s8 / study_s8_stick keyword
+
+Job line (the queue's edit_raw):
+    __import__("unitree_rl_lab.tasks.locomotion.robots.h1_2.adr_env_cfg", fromlist=["x"]).study_s8_adr(self)
+
+What ADR on changes in the cfg (and nothing else): events.adr (mdp.adr.adr_reset, reset mode, after the trunk's randomize_motor_strength)
+and curriculum.adr (mdp.adr.adr_gate); for the delay group every actuator group becomes s8's S8PlantActuatorCfg with a history for the
+widest delay; for the misc group the policy's projected_gravity / base_ang_vel read through the IMU mount (s8's dr_misc observation swap);
+for the com group the reset-time mass event add_hand_payload moves after events.adr (same term, same params: it reads PhysX fresh, so the
+ADR's cached mass rows -- mdp/adr.py _physx -- never overwrite its wrists). No reward term is added or changed: ADR moves the plant's
+ranges only, and its gate reads the reward manager's existing planar-tracking episode sum.
+
+Refused (adr_ranges.check_settings): a group both ADR-driven and given a fixed s8 scale > 0 (dr_gain / dr_delay / dr_com / dr_misc), stick
+ADR with stick_scale > 0 or a stick_band, s8's dr_fric with stick ADR, p_boundary outside (0, 1), t_lo >= t_hi, adr_init outside
+[w_min, w_max] or naming a group that is not ADR-driven; with adr=False, any adr_* keyword away from its default.
+"""
+from isaaclab.actuators import IdealPDActuator
+from isaaclab.managers import CurriculumTermCfg as CurrTerm
+from isaaclab.managers import EventTermCfg as EventTerm
+from isaaclab.managers import SceneEntityCfg
+
+from unitree_rl_lab.tasks.locomotion import mdp
+from unitree_rl_lab.tasks.locomotion.mdp import adr as ADR
+
+from . import adr_ranges as RA
+
+EVENT = "adr"
+ADR_DEFAULTS = dict(adr_groups=RA.GROUPS, adr_init=None, adr_ranges=None, adr_track_term="track_lin_vel_xy", adr_restore=True,
+                    **{f"adr_{k}": v for k, v in RA.SETTINGS.items()})
+
+
+def _check_track_term(cfg, term: str):
+    t = getattr(cfg.rewards, term, None)
+    assert t is not None and float(t.weight) > 0.0, f"[adr] the gate reads rewards.{term}: present with a weight > 0"
+
+
+def _prepare_plant(cfg, groups, table: dict):
+    """the plant underneath each ADR group, checked / made ready (the s8 / stick genes' own checks)"""
+    from .s8_env_cfg import _plant_actuators
+    from .stick_env_cfg import _check_plant
+
+    robot = cfg.scene.robot
+    if "stick" in groups:
+        _check_plant(cfg)                                  # explicit leg / torso actuators, no friction configured, no s8 Coulomb
+    if "gain" in groups:
+        ev = cfg.events.randomize_motor_strength
+        assert ev.mode == "reset" and tuple(ev.params["stiffness_distribution_params"]) == (1.0, 1.0) \
+            and tuple(ev.params["damping_distribution_params"]) == (1.0, 1.0), "[adr gain] the trunk's gain event at scale 1 underneath"
+        for name, a in robot.actuators.items():
+            assert issubclass(a.class_type, IdealPDActuator), f"[adr gain] actuator {name}: an explicit PD (IdealPD) underneath"
+    if "delay" in groups:
+        dmax = float(table["delay"]["delay_steps"][3])
+        for a in _plant_actuators(cfg).values():
+            a.max_delay_steps = max(float(a.max_delay_steps), dmax)
+    if "com" in groups:
+        ab = cfg.events.add_base_mass
+        assert ab.mode == "startup" and tuple(ab.params["mass_distribution_params"]) == (0.0, 0.0), "[adr com] the trunk's torso mass event adds 0"
+        assert getattr(cfg.events, "s8_torso_com_mass", None) is None, "[adr com] s8's CoM event is off"
+    if "misc" in groups:
+        P = cfg.observations.policy
+        assert getattr(cfg.events, "s8_imu_mount", None) is None, "[adr misc] s8's IMU mount event is off"
+        assert P.projected_gravity.func is mdp.projected_gravity and P.base_ang_vel.func is mdp.base_ang_vel, "[adr misc] isaaclab's gravity / gyro underneath"
+        assert not P.projected_gravity.params and not P.base_ang_vel.params, "[adr misc] no params on the policy's gravity / gyro underneath"
+        P.projected_gravity.func = mdp.projected_gravity_imu_mount_env
+        P.base_ang_vel.func = mdp.base_ang_vel_imu_mount_env
+
+
+def gene_adr(cfg, groups, init: dict, table: dict, settings: dict, track_term: str, static_ratio: float, restore: bool):
+    """add events.adr + curriculum.adr (module doc) on a cfg whose ADR groups are otherwise OFF"""
+    assert getattr(cfg.events, EVENT, None) is None and getattr(cfg.curriculum, EVENT, None) is None, "[adr] events / curriculum.adr exist"
+    _check_track_term(cfg, track_term)
+    _prepare_plant(cfg, groups, table)
+    setattr(cfg.events, EVENT, EventTerm(func=ADR.adr_reset, mode="reset", params={
+        "groups": list(groups), "table": table, "init": dict(init), "settings": dict(settings), "track_term": track_term,
+        "static_ratio": float(static_ratio), "restore": bool(restore), "asset_cfg": SceneEntityCfg("robot")}))
+    setattr(cfg.curriculum, EVENT, CurrTerm(func=ADR.adr_gate, params={"event_term_name": EVENT}))
+    if "com" in groups:                  # the reset-time mass events (add_hand_payload) run AFTER events.adr: they read PhysX fresh, so the
+        moved = []                       # ADR's cached mass / inertia rows (mdp/adr.py _physx) never overwrite their wrists
+        for name, t in list(vars(cfg.events).items()):
+            if t is not None and t.mode == "reset" and getattr(t.func, "__name__", "") == "randomize_rigid_body_mass":
+                delattr(cfg.events, name)
+                setattr(cfg.events, name, t)
+                moved.append(name)
+        names = [n for n, t in vars(cfg.events).items() if t is not None]
+        assert all(names.index(n) > names.index(EVENT) for n in moved), "[adr com] the reset mass events after events.adr"
+        print(f"[adr] com: reset-time mass event(s) {moved} moved after events.adr (they read PhysX fresh; no other change)", flush=True)
+    print(f"[adr] ADR ON over {list(groups)} from w {init}; settings {settings}; the gate reads rewards.{track_term}; restore from a "
+          f"checkpoint {restore}. Ranges at the initial widths:\n" + RA.describe(table, init), flush=True)
+
+
+def study_s8_adr(cfg, adr: bool = True, adr_groups=RA.GROUPS, adr_init: dict | None = None, adr_ranges: dict | None = None,
+                 adr_track_term: str = "track_lin_vel_xy", adr_restore: bool = True, adr_p_boundary: float = RA.SETTINGS["p_boundary"],
+                 adr_rho: float = RA.SETTINGS["rho"], adr_n_buffer: int = RA.SETTINGS["n_buffer"], adr_t_hi: float = RA.SETTINGS["t_hi"],
+                 adr_t_lo: float = RA.SETTINGS["t_lo"], adr_delta: float = RA.SETTINGS["delta"], adr_w_min: float = RA.SETTINGS["w_min"],
+                 adr_w_max: float = RA.SETTINGS["w_max"], adr_nominal_window: int = RA.SETTINGS["nominal_window"], **stick_kwargs):
+    """study_s8_stick(cfg, **stick_kwargs) (the s8 gene + the stick gene, unchanged) + ADR over adr_groups (module doc)"""
+    from .stick_env_cfg import study_s8_stick
+
+    given = dict(adr_groups=adr_groups, adr_init=adr_init, adr_ranges=adr_ranges, adr_track_term=adr_track_term, adr_restore=adr_restore,
+                 adr_p_boundary=adr_p_boundary, adr_rho=adr_rho, adr_n_buffer=adr_n_buffer, adr_t_hi=adr_t_hi, adr_t_lo=adr_t_lo,
+                 adr_delta=adr_delta, adr_w_min=adr_w_min, adr_w_max=adr_w_max, adr_nominal_window=adr_nominal_window)
+    if not adr:
+        moved = {k: v for k, v in given.items() if v != ADR_DEFAULTS[k] and not (k == "adr_groups" and tuple(v) == RA.GROUPS)}
+        assert not moved, f"[adr] adr=False with ADR settings {moved}: contradictory (drop them or set adr=True)"
+        study_s8_stick(cfg, **stick_kwargs)
+        return
+    settings = {k: given[f"adr_{k}"] for k in RA.SETTINGS}
+    s8_scales = {k: v for k, v in stick_kwargs.items() if k.startswith("dr_")}
+    groups, init = RA.check_settings(adr_groups, adr_init, s8_scales, stick_kwargs.get("stick_scale"), "stick_band" in stick_kwargs, **settings)
+    kw = dict(stick_kwargs)
+    if "stick" in groups:
+        kw["stick_scale"] = 0.0                            # the ADR owns the friction: the stick gene's fixed band stays off
+    study_s8_stick(cfg, **kw)
+    spec = RA.merged(adr_ranges)
+    if "stick" in groups:                                  # the friction centre: adr_ranges["stick"]["centre"] or stick_centre, not both
+        c_kw, c_ar = kw.get("stick_centre"), (adr_ranges or {}).get("stick", {}).get("centre")
+        assert c_kw is None or c_ar is None or c_kw == c_ar, f"[adr] stick centre given twice: stick_centre {c_kw!r}, adr_ranges {c_ar!r}"
+        spec["stick"]["centre"] = c_ar or c_kw or spec["stick"]["centre"]
+    table = {g: RA.group_table(g, spec[g], float(cfg.sim.dt)) for g in groups}
+    RA.check_table(table)
+    gene_adr(cfg, groups, init, table, settings, adr_track_term, float(kw.get("stick_static_ratio", 1.0)), adr_restore)
