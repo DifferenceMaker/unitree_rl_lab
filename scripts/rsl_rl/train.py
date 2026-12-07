@@ -388,8 +388,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     resume_infos, resumed = None, False
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
-        # load previously trained model with fallback for architecture changes
-        resume_infos, resumed = _safe_resume(runner, resume_path), True
+        # OBSERVATION HISTORY (2026-12-07): a policy group with history_length > 1 warm-started from a ONE-frame checkpoint gets the
+        # parent's actor expanded (newest-frame columns = the parent's, older = 0; utils/history_warmstart.py). Without a history,
+        # or when the checkpoint already reads the stacked width, it returns False at once and the load below runs as before.
+        from unitree_rl_lab.utils.history_warmstart import maybe_load_with_history
+        if not maybe_load_with_history(env.unwrapped, runner, resume_path):
+            # load previously trained model with fallback for architecture changes
+            resume_infos = _safe_resume(runner, resume_path)
+        resumed = True
         if args_cli.reinit_critic:
             from unitree_rl_lab.tasks.locomotion.agents.guarded_ppo import reinit_critic
             reinit_critic(runner.alg)
