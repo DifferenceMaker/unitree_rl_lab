@@ -106,8 +106,12 @@ def export_deploy_cfg(env: ManagerBasedRLEnv, log_dir):
     obs_cfgs = env.observation_manager._group_obs_term_cfgs["policy"]
     obs_terms = zip(obs_names, obs_cfgs)
     cfg["observations"] = {}
+    frame_dims, hist = [], []
     for obs_name, obs_cfg in obs_terms:
         obs_dims = tuple(obs_cfg.func(env, **obs_cfg.params).shape)
+        frame_dims.append(int(np.prod(obs_dims[1:])))
+        hist.append(max(1, int(obs_cfg.history_length or 0)))
+        assert hist[-1] == 1 or obs_cfg.flatten_history_dim, f"policy/{obs_name}: an unflattened history cannot be deployed"
         term_cfg = obs_cfg.copy()
         if term_cfg.scale is not None:
             scale = term_cfg.scale.detach().cpu().numpy().tolist()
@@ -126,6 +130,19 @@ def export_deploy_cfg(env: ManagerBasedRLEnv, log_dir):
         for _ in ["func", "modifiers", "noise", "flatten_history_dim"]:
             del term_cfg[_]
         cfg["observations"][obs_name] = term_cfg
+
+    # --- observation history (2026-12-07): written ONLY when a policy term has history_length > 1, so a history-free
+    # deploy.yaml stays byte-identical. Per-term lengths are already in observations.<term>.history_length; this block states
+    # the layout and the reset rule the deploy side must reproduce (Isaac Lab ObservationManager.compute_group +
+    # CircularBuffer: term-major blocks, oldest frame first; the first frame after a reset fills every slot).
+    if max(hist, default=1) > 1:
+        cfg["obs_history"] = {
+            "history_length": hist[0] if len(set(hist)) == 1 else None,   # None = per term, see observations.<term>
+            "layout": "term_major_oldest_first",
+            "reset": "first_frame_fills",
+            "frame_dim": int(sum(frame_dims)),
+            "obs_dim": int(sum(d * h for d, h in zip(frame_dims, hist))),
+        }
 
     # --- save config file ---
     filename = os.path.join(log_dir, "params", "deploy.yaml")
