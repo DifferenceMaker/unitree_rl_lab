@@ -248,8 +248,9 @@ def main():
     check(len(wid) >= 1 and len(shr) >= 1, f"at least one widening ({len(wid)}) and one narrowing ({len(shr)}) happened")
     log = {k: v for k, v in base.extras.get("log", {}).items() if k.startswith("Curriculum/adr/")}
     fin = all(isinstance(v, float) and v == v and abs(v) != float("inf") for v in log.values())
-    check(len(log) == 27 and fin and all(abs(log[f"Curriculum/adr/{g}_w"] - a.w[g]) < 1e-9 for g in a.groups),
-          f"extras['log'] carries {len(log)} Curriculum/adr/* keys, finite, the widths = the state: "
+    n_keys = 5 * len(a.groups) + 2                  # AdrState.log_dict: per group w + 2 sides x (fill, gate), then nominal_q / _pass
+    check(len(log) == n_keys and fin and all(abs(log[f"Curriculum/adr/{g}_w"] - a.w[g]) < 1e-9 for g in a.groups),
+          f"extras['log'] carries {len(log)} of {n_keys} Curriculum/adr/* keys, finite, the widths = the state: "
           + ", ".join(f"{k.split('/')[-1]} {v:.3f}" for k, v in log.items() if k.endswith("_w") or "nominal" in k))
     # save -> reload
     path = os.path.join(args.out, "adr_state_smoke.pt")
