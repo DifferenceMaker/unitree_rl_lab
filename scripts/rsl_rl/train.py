@@ -392,7 +392,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         # parent's actor expanded (newest-frame columns = the parent's, older = 0; utils/history_warmstart.py). Without a history,
         # or when the checkpoint already reads the stacked width, it returns False at once and the load below runs as before.
         from unitree_rl_lab.utils.history_warmstart import maybe_load_with_history
-        if not maybe_load_with_history(env.unwrapped, runner, resume_path):
+        if maybe_load_with_history(env.unwrapped, runner, resume_path):
+            # the history loader read the checkpoint itself and keeps its bool contract: ADR's state rides in the same file's infos
+            # (a one-frame ADR parent carries infos['adr'], a non-ADR parent none -> adr_init), so read it here as _safe_resume returns it
+            resume_infos = torch.load(resume_path, map_location="cpu", weights_only=False).get("infos")
+        else:
             # load previously trained model with fallback for architecture changes
             resume_infos = _safe_resume(runner, resume_path)
         resumed = True
