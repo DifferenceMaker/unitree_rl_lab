@@ -11,6 +11,12 @@ scripts/stick/dump_env_cfg.py, byte-identical env.yaml). The mechanism: mdp/adr.
                                                        The four groups must be ADR-driven; the plant sets their centre / half0 keys (an
                                                        adr_ranges key it sets too is refused); friction stays the gantry's (the stick
                                                        group or the stick gene, untouched). env.yaml records it: events.adr.params.plant
+    study_s8_adr(cfg, adr_rule="quantile")            (2026-12-09) the QUANTILE pass rule (mdp/adr_state.py's doc): an edge episode passes
+                                                       if it did not fall and tracks at least as well as the worst 5 % of the recent
+                                                       nominal episodes GIVEN its standing share f_s; adr_q_pct (0.05..0.08), adr_ref_n
+                                                       (2048) its settings. Adds events.adr_count (the per-step standing count, an
+                                                       interval event appended last) and rule / q_pct / ref_n to events.adr.params.settings.
+                                                       The default adr_rule="rho" writes neither: env.yaml byte-identical to before.
 
 Job line (the queue's edit_raw):
     __import__("unitree_rl_lab.tasks.locomotion.robots.h1_2.adr_env_cfg", fromlist=["x"]).study_s8_adr(self)
@@ -23,8 +29,10 @@ ADR's cached mass rows -- mdp/adr.py _physx -- never overwrite its wrists). No r
 ranges only, and its gate reads the reward manager's existing planar-tracking episode sum.
 
 Refused (adr_ranges.check_settings): a group both ADR-driven and given a fixed s8 scale > 0 (dr_gain / dr_delay / dr_com / dr_misc), stick
-ADR with stick_scale > 0 or a stick_band, s8's dr_fric with stick ADR, p_boundary outside (0, 1), t_lo >= t_hi, adr_init outside
-[w_min, w_max] or naming a group that is not ADR-driven; with adr=False, any adr_* keyword away from its default.
+ADR with stick_scale > 0 or a stick_band, s8's dr_fric with stick ADR, p_boundary outside (0, 1), t_lo >= t_hi, t_hi below 0.9 (the
+standing 90 % decision, 2026-12-07), adr_init outside [w_min, w_max] or naming a group that is not ADR-driven; with adr=False, any adr_*
+keyword away from its default; (adr_ranges.rule_settings) an unknown adr_rule, adr_q_pct / adr_ref_n with the rho rule, adr_q_pct outside
+0.05..0.08, adr_ref_n < 256; the quantile rule on a tracking term without the standing split (cmd_thr / std_stand).
 """
 from isaaclab.actuators import IdealPDActuator
 from isaaclab.managers import CurriculumTermCfg as CurrTerm
@@ -38,13 +46,30 @@ from . import adr_ranges as RA
 from . import fitted_plants as FP
 
 EVENT = "adr"
+COUNT_EVENT = "adr_count"
 ADR_DEFAULTS = dict(adr_groups=RA.GROUPS, adr_init=None, adr_ranges=None, adr_track_term="track_lin_vel_xy", adr_restore=True,
-                    adr_plant=None, **{f"adr_{k}": v for k, v in RA.SETTINGS.items()})
+                    adr_plant=None, **{f"adr_{k}": v for k, v in RA.SETTINGS.items()},
+                    **{f"adr_{k}": v for k, v in RA.RULE_SETTINGS.items()})
 
 
-def _check_track_term(cfg, term: str):
+def _check_track_term(cfg, term: str, quantile: bool = False):
     t = getattr(cfg.rewards, term, None)
     assert t is not None and float(t.weight) > 0.0, f"[adr] the gate reads rewards.{term}: present with a weight > 0"
+    if quantile:                         # f_s = the reward's own standing gate (|cmd| < cmd_thr switches its kernel to std_stand)
+        assert "cmd_thr" in t.params and "std_stand" in t.params, \
+            f"[adr] adr_rule 'quantile' models q by the standing split of rewards.{term} (params cmd_thr / std_stand): it has {sorted(t.params)}"
+
+
+def _add_count_event(cfg, track_term: str):
+    """events.adr_count (mdp/adr.py adr_count), every step, appended LAST: after every interval event that writes the command (lm7h's
+    handover_command_hold); the trunk's own pattern for an every-step event (interval 0 s, global time)"""
+    assert getattr(cfg.events, COUNT_EVENT, None) is None, f"[adr] events.{COUNT_EVENT} exists"
+    setattr(cfg.events, COUNT_EVENT, EventTerm(func=ADR.adr_count, mode="interval", interval_range_s=(0.0, 0.0), is_global_time=True,
+                                               params={"event_term_name": EVENT}))
+    inter = [n for n, t in vars(cfg.events).items() if t is not None and t.mode == "interval"]
+    assert inter[-1] == COUNT_EVENT, f"[adr] {COUNT_EVENT} must be the last interval event, got {inter}"
+    print(f"[adr] quantile rule: events.{COUNT_EVENT} counts the standing steps (|cmd| < rewards.{track_term}.cmd_thr) after the interval "
+          f"events {inter[:-1]}", flush=True)
 
 
 def _prepare_plant(cfg, groups, table: dict):
@@ -82,7 +107,8 @@ def gene_adr(cfg, groups, init: dict, table: dict, settings: dict, track_term: s
              plant: str | None = None):
     """add events.adr + curriculum.adr (module doc) on a cfg whose ADR groups are otherwise OFF"""
     assert getattr(cfg.events, EVENT, None) is None and getattr(cfg.curriculum, EVENT, None) is None, "[adr] events / curriculum.adr exist"
-    _check_track_term(cfg, track_term)
+    quantile = settings.get("rule", "rho") == "quantile"
+    _check_track_term(cfg, track_term, quantile)
     _prepare_plant(cfg, groups, table)
     params = {"groups": list(groups), "table": table, "init": dict(init), "settings": dict(settings), "track_term": track_term,
               "static_ratio": float(static_ratio), "restore": bool(restore), "asset_cfg": SceneEntityCfg("robot")}
@@ -102,6 +128,8 @@ def gene_adr(cfg, groups, init: dict, table: dict, settings: dict, track_term: s
         names = [n for n, t in vars(cfg.events).items() if t is not None]
         assert all(names.index(n) > names.index(EVENT) for n in moved), "[adr com] the reset mass events after events.adr"
         print(f"[adr] com: reset-time mass event(s) {moved} moved after events.adr (they read PhysX fresh; no other change)", flush=True)
+    if quantile:
+        _add_count_event(cfg, track_term)
     print(f"[adr] ADR ON over {list(groups)} from w {init}; settings {settings}; the gate reads rewards.{track_term}; restore from a "
           f"checkpoint {restore}. Ranges at the initial widths:\n" + RA.describe(table, init), flush=True)
 
@@ -111,14 +139,15 @@ def study_s8_adr(cfg, adr: bool = True, adr_groups=RA.GROUPS, adr_init: dict | N
                  adr_rho: float = RA.SETTINGS["rho"], adr_n_buffer: int = RA.SETTINGS["n_buffer"], adr_t_hi: float = RA.SETTINGS["t_hi"],
                  adr_t_lo: float = RA.SETTINGS["t_lo"], adr_delta: float = RA.SETTINGS["delta"], adr_w_min: float = RA.SETTINGS["w_min"],
                  adr_w_max: float = RA.SETTINGS["w_max"], adr_nominal_window: int = RA.SETTINGS["nominal_window"],
-                 adr_plant: str | None = None, **stick_kwargs):
+                 adr_plant: str | None = None, adr_rule: str = RA.RULE_SETTINGS["rule"], adr_q_pct: float = RA.RULE_SETTINGS["q_pct"],
+                 adr_ref_n: int = RA.RULE_SETTINGS["ref_n"], **stick_kwargs):
     """study_s8_stick(cfg, **stick_kwargs) (the s8 gene + the stick gene, unchanged) + ADR over adr_groups (module doc)"""
     from .stick_env_cfg import study_s8_stick
 
     given = dict(adr_groups=adr_groups, adr_init=adr_init, adr_ranges=adr_ranges, adr_track_term=adr_track_term, adr_restore=adr_restore,
                  adr_p_boundary=adr_p_boundary, adr_rho=adr_rho, adr_n_buffer=adr_n_buffer, adr_t_hi=adr_t_hi, adr_t_lo=adr_t_lo,
                  adr_delta=adr_delta, adr_w_min=adr_w_min, adr_w_max=adr_w_max, adr_nominal_window=adr_nominal_window,
-                 adr_plant=adr_plant)
+                 adr_plant=adr_plant, adr_rule=adr_rule, adr_q_pct=adr_q_pct, adr_ref_n=adr_ref_n)
     if not adr:
         moved = {k: v for k, v in given.items() if v != ADR_DEFAULTS[k] and not (k == "adr_groups" and tuple(v) == RA.GROUPS)}
         assert not moved, f"[adr] adr=False with ADR settings {moved}: contradictory (drop them or set adr=True)"
@@ -127,6 +156,7 @@ def study_s8_adr(cfg, adr: bool = True, adr_groups=RA.GROUPS, adr_init: dict | N
     settings = {k: given[f"adr_{k}"] for k in RA.SETTINGS}
     s8_scales = {k: v for k, v in stick_kwargs.items() if k.startswith("dr_")}
     groups, init = RA.check_settings(adr_groups, adr_init, s8_scales, stick_kwargs.get("stick_scale"), "stick_band" in stick_kwargs, **settings)
+    settings.update(RA.rule_settings(adr_rule, adr_q_pct, adr_ref_n))       # {} for the default rule: the settings exactly as before
     kw = dict(stick_kwargs)
     if "stick" in groups:
         kw["stick_scale"] = 0.0                            # the ADR owns the friction: the stick gene's fixed band stays off

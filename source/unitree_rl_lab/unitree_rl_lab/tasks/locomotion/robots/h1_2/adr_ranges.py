@@ -158,6 +158,31 @@ def bounds(entry, w: float) -> tuple:
 
 
 SETTINGS = dict(p_boundary=0.25, rho=0.85, n_buffer=256, t_hi=0.9, t_lo=0.6, delta=0.05, w_min=0.0, w_max=1.0, nominal_window=1024)
+T_HI_MIN = 0.9          # the widen gate never below 90 % pass (decision 2026-12-07: a band widens only where the policy succeeds)
+
+# THE PASS RULE (2026-12-09): "rho" (the default, unchanged) = time-out AND q >= rho x q_nom; "quantile" = time-out AND q's residual
+# from the nominal fit q ~ a f_s + b (1 - f_s) >= the q_pct quantile of the nominal residuals (mdp/adr_state.py's doc). ref_n = the
+# nominal episodes the fit and the quantile are taken over: 2048 (measured on sr1_stick_hist_adr: SE of r05 0.0022, of the nominal pass
+# probability 0.005, against the 256-buffer's own sqrt(0.05 x 0.95 / 256) = 0.014; ~42 iterations to fill at 8192 envs x 60 s episodes).
+# q_pct in [0.05, 0.08]: below 0.05 the test loosens toward "did not fall" (a back door around the 90 % gate); at 0.10 a nominal episode
+# passes only 0.90 x 0.994 < 0.9 and the gate is shut again by construction.
+RULES = ("rho", "quantile")
+RULE_SETTINGS = dict(rule="rho", q_pct=0.05, ref_n=2048)
+Q_PCT_RANGE = (0.05, 0.08)
+
+
+def rule_settings(rule: str = "rho", q_pct: float = 0.05, ref_n: int = 2048) -> dict:
+    """the pass rule's entries of events.adr.params.settings: {} for the default "rho" (so every env.yaml written before 2026-12-09 is
+    unchanged byte for byte), {rule, q_pct, ref_n} for "quantile". Refused: an unknown rule, q_pct / ref_n moved with the rho rule, q_pct
+    outside Q_PCT_RANGE, ref_n < 256."""
+    assert rule in RULES, f"[adr] adr_rule {rule!r}: one of {RULES}"
+    if rule == "rho":
+        assert float(q_pct) == RULE_SETTINGS["q_pct"] and int(ref_n) == RULE_SETTINGS["ref_n"], \
+            f"[adr] adr_q_pct / adr_ref_n ({q_pct}, {ref_n}) belong to adr_rule='quantile'"
+        return {}
+    assert Q_PCT_RANGE[0] <= float(q_pct) <= Q_PCT_RANGE[1], f"[adr] adr_q_pct {q_pct} outside {Q_PCT_RANGE} (see RULE_SETTINGS)"
+    assert int(ref_n) >= 256, f"[adr] adr_ref_n {ref_n} < 256: the reference quantile too noisy"
+    return dict(rule="quantile", q_pct=float(q_pct), ref_n=int(ref_n))
 
 
 def check_settings(groups, init: dict | None, s8_scales: dict, stick_scale, stick_band_given: bool, **st) -> tuple:
@@ -172,6 +197,7 @@ def check_settings(groups, init: dict | None, s8_scales: dict, stick_scale, stic
     assert 0.0 < float(p["rho"]) <= 1.5, f"[adr] rho in (0, 1.5], got {p['rho']}"
     assert int(p["n_buffer"]) >= 1 and int(p["nominal_window"]) >= 1, "[adr] n_buffer, nominal_window >= 1"
     assert 0.0 <= float(p["t_lo"]) < float(p["t_hi"]) <= 1.0, f"[adr] 0 <= t_lo < t_hi <= 1, got {p['t_lo']}, {p['t_hi']}"
+    assert float(p["t_hi"]) >= T_HI_MIN, f"[adr] t_hi {p['t_hi']} < {T_HI_MIN}: the 90 % widen gate is a standing decision (2026-12-07)"
     assert 0.0 < float(p["delta"]) <= 1.0, f"[adr] delta in (0, 1], got {p['delta']}"
     assert 0.0 <= float(p["w_min"]) <= float(p["w_max"]) <= 1.0, f"[adr] 0 <= w_min <= w_max <= 1, got {p['w_min']}, {p['w_max']}"
     init = dict(init or {})

@@ -249,6 +249,8 @@ def main():
     log = {k: v for k, v in base.extras.get("log", {}).items() if k.startswith("Curriculum/adr/")}
     fin = all(isinstance(v, float) and v == v and abs(v) != float("inf") for v in log.values())
     n_keys = 5 * len(a.groups) + 2                  # AdrState.log_dict: per group w + 2 sides x (fill, gate), then nominal_q / _pass
+    if a.rule == "quantile":                        # + per group 2 sides x edge pass, ref_fill / a / b / r05 / line, kernel_changes, skipped
+        n_keys += 2 * len(a.groups) + 7
     check(len(log) == n_keys and fin and all(abs(log[f"Curriculum/adr/{g}_w"] - a.w[g]) < 1e-9 for g in a.groups),
           f"extras['log'] carries {len(log)} of {n_keys} Curriculum/adr/* keys, finite, the widths = the state: "
           + ", ".join(f"{k.split('/')[-1]} {v:.3f}" for k, v in log.items() if k.endswith("_w") or "nominal" in k))

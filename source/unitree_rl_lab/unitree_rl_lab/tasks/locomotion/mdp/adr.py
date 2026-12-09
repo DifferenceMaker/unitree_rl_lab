@@ -19,6 +19,14 @@ a job does).
               (track_lin_vel_xy: exp(-|v_cmd,xy - v_xy|^2 / s^2), s the tracking-std ladder's std, command-relative near a small
               command); the gate compares a boundary episode with the NOMINAL envs' running mean of the SAME q, so a ladder step or a
               command-curriculum step moves both sides together. Returns AdrState.log_dict() -> logged as Curriculum/<term>/<key>.
+              The QUANTILE rule (adr_rule="quantile", 2026-12-09; mdp/adr_state.py's doc): the same q, scored against a fit
+              q ~ a f_s + b (1 - f_s) of the recent nominal episodes; the gate also passes the episode lengths (the step-count check) and
+              checks the tracking kernel's parameters (_kernel_key) at every call: a change clears the reference.
+  adr_count   (quantile rule only) interval event, every env step, AFTER the command manager and every other interval event (the gene
+              appends it last: after lm7h's handover_command_hold, which zeroes held commands): per env, the steps whose command the
+              tracking reward scores next at its standing std, |cmd| < the tracking term's own cmd_thr (track_lin_vel_xy_split's gate,
+              read from the reward term) -> f_s = standing steps / steps at the episode's end. isaaclab's order: reward(t) reads the
+              command computed at the end of step t-1, and the count runs right after it, so the counts of an episode = its length.
   attach_to_runner(env, runner, resume_infos)   train.py: restore the state from a resumed checkpoint's rsl_rl `infos` (None = a
               scratch run or a non-ADR parent -> adr_init), redraw every env at the restored widths, and make runner.save put
               infos["adr"] = the state into every checkpoint. A no-op (returns None) on an env without ADR.
@@ -35,7 +43,8 @@ from . import s8 as S8
 from . import stick as ST
 from .adr_state import SIDES, AdrState
 
-__all__ = ["adr_reset", "adr_gate", "get_adr", "find_adr", "live_values", "write_group", "restore_from_infos", "attach_to_runner"]
+__all__ = ["adr_reset", "adr_gate", "adr_count", "get_adr", "find_adr", "live_values", "write_group", "restore_from_infos",
+           "attach_to_runner"]
 
 PROOF_EVERY = 500
 ARM_PREFIX = "armature:"
@@ -63,7 +72,9 @@ def get_adr(env, event_term_name: str = "adr") -> AdrState:
         env.adr = a
         print(f"[adr] state created on the env: groups {a.groups}, widths {a.w}, p_boundary {a.p_boundary}, rho {a.rho}, n_buffer "
               f"{a.n_buffer}, t_hi {a.t_hi} / t_lo {a.t_lo}, delta {a.delta}, w in [{a.w_min}, {a.w_max}], nominal window "
-              f"{a.nominal_window} episodes, gate term {a.track_term}", flush=True)
+              f"{a.nominal_window} episodes, gate term {a.track_term}"
+              + (f"; QUANTILE rule: reference = the last {a.ref_n} timed-out nominal episodes, pass at residual >= their "
+                 f"{a.q_pct:g} quantile" if a.rule == "quantile" else ""), flush=True)
     return a
 
 
@@ -235,9 +246,27 @@ def _proof(env, a: AdrState, ids, k, side):
     print(f"[adr] reset call {a.calls}, {len(ids)} envs drawn, {int((k >= 0).sum())} boundary; LIVE read-back: " + "; ".join(parts), flush=True)
 
 
+def _kernel_key(env, a: AdrState) -> list:
+    """the tracking term's numeric parameters (std = the ladder's rung, std_stand, cref, fmin, cmd_thr), [[name, value], ...] sorted: the
+    kernel q is averaged over (its weight is divided out of q, so it is not part of the key)"""
+    p = env.reward_manager.get_term_cfg(a.track_term).params
+    return [[k, float(v)] for k, v in sorted(p.items()) if isinstance(v, (int, float)) and not isinstance(v, bool)]
+
+
+def adr_count(env, env_ids, event_term_name: str = "adr"):
+    """interval event of the quantile rule (module doc): + 1 step and + 1[|cmd| < cmd_thr] per env"""
+    a = get_adr(env, event_term_name)
+    p = env.reward_manager.get_term_cfg(a.track_term).params
+    cmd = env.command_manager.get_command(p.get("command_name", "base_velocity"))
+    a.count_steps(torch.linalg.norm(cmd, dim=1) < float(p["cmd_thr"]))
+
+
 def adr_gate(env, env_ids, event_term_name: str = "adr") -> dict:
     """curriculum term: score the ended episodes (module doc); returns the log dict (Curriculum/<term>/<key>)"""
     a = get_adr(env, event_term_name)
+    if a.rule == "quantile" and a.check_kernel(_kernel_key(env, a)):
+        print(f"[adr] step {env.common_step_counter}: tracking kernel now {dict(map(tuple, a.kernel))} (change {a.kernel_changes}): the "
+              f"reference ring cleared, every running episode unscored (it straddles two kernels)", flush=True)
     if env_ids is None or isinstance(env_ids, slice) or len(env_ids) == 0:      # compute(None) on a resume: nothing ended
         return a.log_dict()
     ids = _ids(env, env_ids)
@@ -245,6 +274,16 @@ def adr_gate(env, env_ids, event_term_name: str = "adr") -> dict:
     w = float(rm.get_term_cfg(a.track_term).weight)
     L = env.episode_length_buf[ids].clamp(min=1).float()
     q = rm._episode_sums[a.track_term][ids] / (w * env.step_dt * L)
+    if a.rule == "quantile":
+        for g, sd, m, w0, w1 in a.end_episodes(ids, env.termination_manager.time_outs[ids], q, L):
+            verdict = "WIDEN" if w1 > w0 else ("SHRINK" if w1 < w0 else ("hold (at a limit)" if m >= a.t_hi or m <= a.t_lo else "hold"))
+            r = a.ref
+            print(f"[adr] step {env.common_step_counter}: {g} {sd} buffer full ({a.n_buffer} episodes), pass mean {m:.3f} (widen >= "
+                  f"{a.t_hi}, shrink <= {a.t_lo}; QUANTILE reference a {r.a:.4f} b {r.b:.4f} r05 {r.r05:+.4f}{'' if r.line else ' (mean)'} "
+                  f"over {r.count} nominal episodes, nominal pass {round(a.nominal_pass, 3) if a.nominal_pass is not None else None}, "
+                  f"{g} {sd} pass {a.edge_pass[2 * a.groups.index(g) + SIDES.index(sd)]:.3f}; step-count mismatches {a.count_mismatch}) "
+                  f"-> {verdict}: w {w0:g} -> {w1:g}", flush=True)
+        return a.log_dict()
     for g, sd, m, w0, w1 in a.end_episodes(ids, env.termination_manager.time_outs[ids], q):
         verdict = "WIDEN" if w1 > w0 else ("SHRINK" if w1 < w0 else ("hold (at a limit)" if m >= a.t_hi or m <= a.t_lo else "hold"))
         print(f"[adr] step {env.common_step_counter}: {g} {sd} buffer full ({a.n_buffer} episodes), pass mean {m:.3f} (widen >= {a.t_hi}, "

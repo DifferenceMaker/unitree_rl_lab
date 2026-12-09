@@ -10,6 +10,8 @@ s8_hist_env_cfg.study_s8_hist), so two of them cannot be called on one cfg. This
                                                                                 (2026-12-09) gain / delay / CoM / armature / IMU bands centred
                                                                                 on a fitted plant ("n3best", "g3", "span"; fitted_plants.py),
                                                                                 friction the gantry's per side
+    study_s8_sr(cfg, stick=True, adr=True, ..., adr_rule="quantile")           (2026-12-09) the ADR gate's quantile pass rule (adr_env_cfg's
+                                                                                doc); the default adr_rule="rho" = the rule of every row before
 
 ORDER: the plant first, through the chain adr_env_cfg already builds (study_s8 -> stick gene -> ADR), the observation history last.
 gene_obs_history only sets observations.policy.history_length / flatten_history_dim; ADR's misc group swaps a policy term's func, never
