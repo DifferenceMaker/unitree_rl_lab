@@ -10,9 +10,15 @@ robots/h1_2/adr_ranges.py, the REAL files loaded by path. Checks:
      a key the plant does not set is kept.
   5. against the MuJoCo side, where that repo exists (--mujoco, default ~/Projects/robot_projects/repos/unitree_mujoco; skipped
      otherwise, as on a training host): the source md5s, every copied value = the file's bit for bit, every key of each file mapped
-     or named in UNMAPPED (one pattern), the "stock" keys at plant_fit_cl.STOCK, the flags plant_fit_cl.rig_args gives the rig carry the
-     same numbers (--gain, --delay, --torso-com, --mass, --armature-scale, --imu-rp), and the MuJoCo body = MJ_BASE (md5, torso_link
-     mass / CoM, leg armature, force ranges).
+     (MAP), mapped when extended (EXT_MAP) or named in UNMAPPED (one pattern), the "stock" keys at plant_fit_cl.STOCK, the flags
+     plant_fit_cl.rig_args gives the rig carry the same numbers (--gain, --delay, --torso-com, --mass, --armature-scale, --imu-rp,
+     --damp; the encoder vector plant_fit_cl.enc_vec in motor order), and the MuJoCo body = MJ_BASE (md5, torso_link mass / CoM, leg
+     armature, force ranges, the model's joint damping 1 that damp_scale replaces).
+  6. (2026-12-09) the EXTENDED plants "<plant>_x": damping relative +-10 % (worked: n3best 0.10316 -> 0.09284 .. 0.11347), w = 1 edge
+     0.05 .. 0.34; encoder centres = the fit's 12 offsets, +-0.005 rad on the five determined ones and +-0.02 on the other seven, w = 1
+     edge centre +-0.05, torso 0 +- 0.02; span_x = the hull; the ADR table from each: stick Fs and the four mapped groups bit for bit
+     the plain plant's, + stick.viscous and the enc group; the refusals (an extended plant without the enc / stick group ADR-driven,
+     dr_enc_ankle > 0 next to the enc group, an unknown group); the default adr_groups never contain enc.
 Usage: python -I scripts/test_fitted_plant.py [--mujoco DIR]   (section 5's rig_args part needs numpy, else it is reported skipped)
 """
 import argparse
@@ -96,7 +102,7 @@ def test_adr_table(FP, RA):
     print("2. the ADR table the gene builds from each plant")
     legs = RA.LEG_JOINTS
     grp = {j: ("gain_hip" if "_hip_" in j else "gain_knee" if "_knee" in j else "gain_ankle") for j in legs}
-    for name in FP.names():
+    for name in [n for n in FP.names() if not FP.is_ext(n)]:      # the extended plants: section 6
         t = RA.table(RA.GROUPS, FP.merge(name, None, RA.GROUPS))
         b = FP.bands(name)
         r6 = lambda x: round(float(x), 6)
@@ -164,12 +170,18 @@ def test_mujoco(FP, root: Path):
         raw[p] = J["best"]["params"] if "best" in J else J["params"]
         same = all(raw[p][k] == v for k, v in d["values"].items())
         check(md5(f) == d["md5"] and same, f"{p}: {d['source']} md5 {md5(f)[:12]} = the table's; the {len(d['values'])} copied values = the file's bit for bit")
+        same_x = all(raw[p][k] == v for k, v in FP.EXT_VALUES[p].items())
+        check(same_x, f"{p}: the {len(FP.EXT_VALUES[p])} extended values (damp_scale {FP.EXT_VALUES[p]['damp_scale']:.5f}, 12 encoder offsets) "
+              "= the file's bit for bit")
         keys = set(raw[p])
         mapped = {k for k, *_ in FP.MAP}
-        orphan = sorted(k for k in keys - mapped if FP.unmapped_reason(k) is None)
-        both = sorted(k for k in keys & mapped if FP.unmapped_reason(k) is not None)
-        check(not orphan and not both, f"{p}: all {len(keys)} keys accounted ({len(keys & mapped)} mapped, {len(keys - mapped)} unmapped with a "
-              f"reason){'; orphans ' + str(orphan) if orphan else ''}{'; mapped AND unmapped ' + str(both) if both else ''}")
+        ext = {k for k, *_ in FP.EXT_MAP}
+        orphan = sorted(k for k in keys - mapped - ext if FP.unmapped_reason(k) is None)
+        both = sorted(k for k in keys & (mapped | ext) if FP.unmapped_reason(k) is not None)
+        check(not orphan and not both and ext <= keys and not (mapped & ext),
+              f"{p}: all {len(keys)} keys accounted ({len(keys & mapped)} mapped, {len(keys & ext)} mapped when extended, "
+              f"{len(keys - mapped - ext)} unmapped with a reason){'; orphans ' + str(orphan) if orphan else ''}"
+              f"{'; mapped AND unmapped ' + str(both) if both else ''}")
     try:
         import numpy  # noqa: F401
     except ImportError:
@@ -198,6 +210,13 @@ def test_mujoco(FP, root: Path):
               f"{p}: the rig's flags carry the mapped numbers: --gain {a['--gain']} (hips, knees, ankles), --delay {a['--delay']} frames "
               f"({2 * int(a['--delay'])} ms), --torso-com {b['--torso-com']}, --mass {pvd['--mass']}, --armature-scale {pvd['--armature-scale']}, "
               f"--imu-rp {b['--imu-rp']}")
+        x = FP.EXT_VALUES[p]
+        ev = F.enc_vec(F.load_params(str(sim / FP.PLANTS[p]["source"])))
+        order = [k for k, *_ in FP.EXT_MAP[1:]]
+        check(pvd["--damp"] == f"legs={x['damp_scale']:.4f}" and [float(e) for e in ev[:12]] == [x[k] for k in order]
+              and not any(ev[12:]) and order == list(F.ENC) and [FP.ENC_JOINT[k] for k in order] == list(FP.RA.LEG_JOINTS),
+              f"{p}: the extended numbers the rig runs: --damp {pvd['--damp']} (the 12 leg joints), plant_fit_cl.enc_vec = the 12 offsets "
+              "in motor order 0..11 (= adr_ranges.LEG_JOINTS' order), 0 on the other 15 joints")
     body = root / "unitree_robots/h1_2" / Path(FP.MJ_BASE["source"]).name
     x = ET.parse(body).getroot()
     tl = x.find(".//body[@name='torso_link']/inertial")
@@ -210,6 +229,58 @@ def test_mujoco(FP, root: Path):
           and tuple(float(s) for s in tl.get("pos").split()) == FP.MJ_BASE["torso_com"] and arm_ok and eff_ok,
           f"the MuJoCo body {body.name} = MJ_BASE: md5 {md5(body)[:12]}, torso_link {tl.get('mass')} kg at ({tl.get('pos')}), the 12 leg "
           "joints' armature and force ranges")
+    dj = x.find(".//default/joint")
+    own = [j for j in sides if jt[j].get("damping") is not None]
+    check(dj is not None and float(dj.get("damping")) == 1.0 and not own,
+          f"the MuJoCo body's joint damping = the default class's {dj.get('damping') if dj is not None else None} Nm s/rad on every leg joint "
+          "(none sets its own): the value damp_scale REPLACES (plant_variant.py --damp)")
+
+
+def test_ext(FP, RA):
+    print("6. the extended plants (damping + encoder centres)")
+    G = RA.GROUPS + ("enc",)
+    n3, g3 = FP.narrow_ext("n3best"), FP.narrow_ext("g3")
+    check(set(FP.EXT_VALUES) == set(FP.PLANTS) and all(set(v) == {k for k, *_ in FP.EXT_MAP} and all(math.isfinite(x) for x in v.values())
+                                                         for v in FP.EXT_VALUES.values())
+          and set(FP.ENC_JOINT.values()) == set(RA.LEG_JOINTS) and set(FP.ENC_DETERMINED) <= set(FP.ENC_JOINT),
+          f"both plants: damp_scale + 12 encoder offsets, finite; the 12 offsets name the 12 leg joints; determined = {FP.ENC_DETERMINED}")
+    c, h = n3["damp_scale"]
+    check(close(c, 0.10315906283006034) and close(h, 0.10315906283006034 * 0.10) and close(g3["damp_scale"][1], 0.14801387811932648 * 0.10),
+          f"damping relative +-10 %: n3best {c:.5f} +- {h:.5f} = {c - h:.5f} .. {c + h:.5f}, g3 {g3['damp_scale'][0]:.5f} +- {g3['damp_scale'][1]:.5f}")
+    check(all(n3[k][1] == (0.005 if k in FP.ENC_DETERMINED else 0.02) for k in FP.ENC_JOINT) and all(n3[k] == g3[k] for k in FP.ENC_JOINT),
+          "encoder half-widths 0.005 rad (the five determined) / 0.02 rad (the other seven), the same centres in both plants")
+    sx = FP.ext_bands("span_x")
+    check(sx["damp_scale"] == (n3["damp_scale"][0] - n3["damp_scale"][1], g3["damp_scale"][0] + g3["damp_scale"][1])
+          and all(sx[k] == FP.ext_bands("n3best_x")[k] for k in FP.ENC_JOINT),
+          f"span_x = the hull: damping {sx['damp_scale'][0]:.5f} (n3best's low end) .. {sx['damp_scale'][1]:.5f} (g3's high end), the "
+          "encoder bands = each plant's (equal centres)")
+    r6 = lambda v: round(float(v), 6)
+    for name in ("n3best", "g3", "span"):
+        tx = RA.table(G, FP.merge(name + "_x", None, G))
+        tp = RA.table(RA.GROUPS, FP.merge(name, None, RA.GROUPS))
+        e = FP.ext_bands(name + "_x")
+        same = all(tx[g] == tp[g] for g in ("gain", "delay", "com", "misc")) and {k: v for k, v in tx["stick"].items() if k != RA.VISCOUS} == tp["stick"]
+        visc = tx["stick"][RA.VISCOUS] == [r6(e["damp_scale"][0]), r6(e["damp_scale"][1]), 0.05, 0.34]
+        enc = all(tx["enc"][FP.ENC_JOINT[k]] == [r6(e[k][0]), r6(e[k][1]), r6(0.5 * sum(e[k]) - 0.05), r6(0.5 * sum(e[k]) + 0.05)]
+                  for k in FP.ENC_JOINT) and tx["enc"]["torso_joint"] == [-0.02, 0.02, -0.05, 0.05] and len(tx["enc"]) == 13
+        check(same and visc and enc and RA.VISCOUS not in tp["stick"],
+              f"{name}_x: stick Fs + gain / delay / com / misc = {name}'s table bit for bit; stick.viscous {tx['stick'][RA.VISCOUS]}; enc 13 "
+              f"joints (right ankle roll {tx['enc']['right_ankle_roll_joint']}, left knee {tx['enc']['left_knee_joint']}, torso "
+              f"{tx['enc']['torso_joint']}); the plain plant has no viscous parameter")
+    check(refused(FP.merge, "n3best_x", None, RA.GROUPS) and refused(FP.merge, "g3_x", None, ("gain", "delay", "com", "misc", "enc"))
+          and refused(FP.merge, "span_x", {"enc": {"half1": 0.03}}, G) and refused(FP.ext_bands, "g3"),
+          "refused: an extended plant without the enc (or the stick) group ADR-driven; a key it sets given in adr_ranges too; ext_bands of "
+          "a plain plant")
+    check(refused(RA.check_settings, G, None, {"dr_enc_ankle": 0.55}, None, False)
+          and not refused(RA.check_settings, G, None, {"dr_enc_ankle": 0.0}, None, False)
+          and not refused(RA.check_settings, RA.GROUPS, None, {"dr_enc_ankle": 0.55}, None, False)
+          and refused(RA.check_settings, RA.GROUPS + ("enx",), None, {}, None, False) and refused(RA.table, ("enx",)),
+          "the enc group next to s8's dr_enc_ankle 0.55 is refused (0 is fine; without the enc group dr_enc_ankle stays as before); an "
+          "unknown group is refused")
+    check("enc" not in RA.GROUPS and RA.ALL_GROUPS == RA.GROUPS + ("enc",) and RA.DEFAULTS["stick"][RA.VISCOUS] is None
+          and "extended" not in FP.provenance("n3best") and FP.provenance("g3_x")["extended"],
+          "the default adr_groups are the five of before (no enc), the default stick group has no viscous parameter, a plain plant's "
+          "provenance as before; an extended one names its extension")
 
 
 def main():
@@ -223,6 +294,7 @@ def main():
     test_unchanged(FP, RA)
     test_refusals(FP, RA)
     test_mujoco(FP, Path(a.mujoco))
+    test_ext(FP, RA)
     print("ALL PASS" if not FAILS else f"{len(FAILS)} FAIL:\n  " + "\n  ".join(FAILS))
     sys.exit(1 if FAILS else 0)
 

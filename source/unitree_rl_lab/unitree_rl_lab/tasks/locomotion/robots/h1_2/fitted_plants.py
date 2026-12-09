@@ -22,9 +22,26 @@ Scales and offsets act on the SAME base in both worlds (MJ_BASE: torso_link mass
 Isaac's h1_2_comx06_hand790.urdf + UNITREE_H1_2_CFG; scripts/adr/smoke_fitted_plant.py reads the Isaac side back from PhysX).
 
 NOT MAPPED (UNMAPPED below, one reason each): the joint friction family (Coulomb fric_* / fj_*, lr_ratio, gear loss, load stiction,
-passive damping, the friction impedance) -- the gantry's per-side stick friction owns joint friction (decision 2026-12-09); the encoder
-offsets (the encoder band / ladder); load flex, joint play, series compliance, soft contact and sole (no Isaac mechanism); the foot-floor
-friction (the trunk's material event already draws 0.8-1.2 around it); everything at its stock value in both plants.
+the friction impedance) -- the gantry's per-side stick friction owns joint friction (decision 2026-12-09); load flex, joint play, series
+compliance, soft contact and sole (no Isaac mechanism); the foot-floor friction (the trunk's material event already draws 0.8-1.2 around
+it); everything at its stock value in both plants.
+
+EXTENDED PLANTS (2026-12-09, tier A of the extended set; adr_plant="n3best_x" | "g3_x" | "span_x" = the plant above PLUS, EXT_MAP):
+  damp_scale   MuJoCo joint damping of the 12 leg joints (Nm s/rad), REPLACING   stick . viscous: PhysX joint viscous friction (column 2
+               the model's 1 (plant_fit_cl.rig_args --damp legs=..., a passive   of the stick writer, Nm s/rad) of the 12 leg joints, one
+               force -c dq the solver integrates)                                 value per env; the Isaac legs carry NO other passive
+                                                                                  damping (URDF without <dynamics>, PhysX drive damping 0
+                                                                                  under the explicit actuators, link damping 0: read back by
+                                                                                  scripts/adr/smoke_plant_ext.py), so the value is the total
+  enc_<j>_<s>  the bridge's encoder zero offset (rad): the PD and lowstate read    enc . <joint>: env.encoder_offset (mdp/dr.py): the policy
+               q + e (unitree_sdk2_bridge.h encoder_offsets, reported = true + e)  observes q + e, its target is applied - e (the same PD
+                                                                                  law); the fits ran WITH the robot's table C, so e is the
+                                                                                  residual the policy sees (no double count)
+  Bands: damping RELATIVE (half-width = the stick group's half0 0.10 x c), w = 1 edge 0.05 .. 0.34 Nm s/rad (the top-5 % ranges of the n3
+  and g3 searches); encoder ABSOLUTE, half-width 0.005 rad on the five offsets round 2 determined in both fits (ENC_DETERMINED), 0.02 rad on
+  the other seven, w = 1 edge centre +- 0.05 rad. The torso joint is in the enc group at centre 0 +- 0.02 (the fits have no torso offset;
+  the trunk's band had one). The enc group REPLACES the trunk's encoder event and the s8 / s7 encoder ladder (adr_env_cfg._prepare_plant:
+  both removed, refused with dr_enc_ankle > 0): a second event would silently overwrite env.encoder_offset.
 
 WIDTHS (the band at ADR width w = 0; ADR's w = 1 range is the s8 full range widened to contain it, as before): each parameter's half-width
 is sr1_stick_hist_adr5's (adr_ranges.DEFAULTS half0), RELATIVE for a scale (gain, torso mass, armature: half0 / the default centre, e.g.
@@ -57,6 +74,13 @@ PLANTS = {                                              # copied 2026-12-09 from
                            mass_torso=0.938754994788976, arm_scale=1.1067797905751249, imu_roll=-0.004614919268140005,
                            imu_pitch=-0.019369417695381374)),
 }
+_ENC = dict(enc_hy_l=0.0433382908806091, enc_hp_l=0.019492395991613065, enc_hr_l=0.021865092812509274, enc_kn_l=-0.04570838132742983,
+            enc_ap_l=-0.034753292394052324, enc_ar_l=-0.01404502159128829, enc_hy_r=0.01293478583341863, enc_hp_r=0.00944860372267202,
+            enc_hr_r=-0.02984096068665822, enc_kn_r=-0.02440283493404615, enc_ap_r=0.049357863307537914, enc_ar_r=0.05133995699014132)
+EXT_VALUES = {                                          # copied 2026-12-09 from the same files (the encoder offsets: equal in both, g3 inherited them)
+    "n3best": dict(damp_scale=0.10315906283006034, **_ENC),
+    "g3": dict(damp_scale=0.14801387811932648, **_ENC),
+}
 MAP = (                                                 # plant key -> (ADR group, ADR parameter, "scale" | "offset")
     ("gain_hip", "gain", ".*_hip_.*_joint", "scale"),
     ("gain_knee", "gain", ".*_knee_joint", "scale"),
@@ -70,14 +94,21 @@ MAP = (                                                 # plant key -> (ADR grou
     ("imu_pitch", "misc", "imu_pitch", "offset"),
 )
 GROUPS = ("gain", "delay", "com", "misc")              # every one ADR-driven when a plant is selected
+EXT = "_x"                                              # adr_plant "<plant>_x": the plant + EXT_MAP (module doc, EXTENDED PLANTS)
+EXT_GROUPS = ("stick", "enc")                           # ... and these ADR-driven too
+ENC_JOINT = {f"enc_{k}_{s[0]}": f"{s}_{j}_joint" for s in ("left", "right")      # plant_fit_cl.ENC = SDK motor order 0..11
+             for k, j in (("hy", "hip_yaw"), ("hp", "hip_pitch"), ("hr", "hip_roll"), ("kn", "knee"), ("ap", "ankle_pitch"), ("ar", "ankle_roll"))}
+ENC_DETERMINED = ("enc_hr_l", "enc_ap_l", "enc_hp_r", "enc_kn_r", "enc_ap_r")   # determined in both round-2 fits (PLANT_FIT_2026-11-25.md)
+ENC_HALF0 = (0.005, 0.02)                               # rad, half-width at w = 0: (a determined offset, any other)
+ENC_HALF1 = 0.05                                        # rad, half-width at w = 1 about the same centre
+DAMP_HALF0_REL = 0.10                                   # the stick group's half0 (adr_ranges.DEFAULTS), relative
+DAMP_FULL = (0.05, 0.34)                                # Nm s/rad at w = 1: the n3 / g3 searches' top-5 % p10 .. p90, joined
+EXT_MAP = (("damp_scale", "stick", "viscous", "scale"),) + tuple((k, "enc", j, "offset") for k, j in ENC_JOINT.items())
 UNMAPPED = (                                            # (regex over the plant file's keys, the reason); the unit test accounts every key
     (r"fric_.*|fj_.*", "joint Coulomb friction: the gantry's per-side stick friction owns it (stick_ranges.MEASURED, decision 2026-12-09)"),
     (r"lr_ratio", "the left / right ratio of the joint friction (L x sqrt r, R / sqrt r) and of the gear loss: neither is mapped"),
     (r"loss_.*|stic_.*", "load-dependent gear loss / stiction (fractions of |tau|): no PhysX or actuator equivalent; friction family"),
-    (r"damp_scale", "passive joint damping (Nm s/rad, replaces the model's 1): PhysX's viscous friction coefficient is the like quantity, "
-                    "but the fit traded it against its own Coulomb friction and gear loss, which the gantry replaces"),
     (r"fimp_ankle", "MuJoCo's soft friction constraint (solimpfriction): PhysX joint friction is a hard constraint; friction family"),
-    (r"enc_.*", "encoder zero offsets: the encoder band / ladder owns them (s8 dr_enc_ankle, lm7t)"),
     (r"flex_.*|play_.*|sea_.*", "load flex / joint play / series compliance on the encoder side: no Isaac mechanism"),
     (r"contact_.*|foot_tor|sole_.*", "MuJoCo soft-contact timeconst / damping ratio, torsional friction, soft sole: no PhysX equivalent"),
     (r"foot_mu", "foot-floor friction (one mu on a soft contact): the trunk's material event draws 0.8-1.2 (PhysX static / dynamic, "
@@ -100,11 +131,43 @@ def rig_delay_ms(delay_ms: float) -> float:
 
 
 def names() -> tuple:
-    return tuple(PLANTS) + (SPAN,)
+    base = tuple(PLANTS) + (SPAN,)
+    return base + tuple(n + EXT for n in base)
 
 
 def _check(name: str):
     assert name in names(), f"[plant] unknown fitted plant {name!r} (one of {names()})"
+
+
+def is_ext(name: str) -> bool:
+    return name.endswith(EXT)
+
+
+def base_name(name: str) -> str:
+    """'n3best_x' -> 'n3best' (an extended plant's mapped part = the plant's own)"""
+    return name[: -len(EXT)] if is_ext(name) else name
+
+
+def narrow_ext(plant: str) -> dict:
+    """{extended key: (Isaac centre, half-width)} of one fitted plant (module doc, EXTENDED PLANTS)"""
+    assert plant in PLANTS, f"[plant] extended bands exist for {tuple(PLANTS)}, got {plant!r}"
+    v = EXT_VALUES[plant]
+    out = {}
+    for key, g, p, kind in EXT_MAP:
+        c = float(v[key])
+        out[key] = (c, abs(c) * DAMP_HALF0_REL) if key == "damp_scale" else (c, ENC_HALF0[0] if key in ENC_DETERMINED else ENC_HALF0[1])
+    return out
+
+
+def ext_bands(name: str) -> dict:
+    """{extended key: (lo, hi)} at w = 0: one plant's c +- h, or (span_x) the hull of both plants' bands"""
+    _check(name)
+    assert is_ext(name), f"[plant] {name!r} is not an extended plant (one of {[n for n in names() if is_ext(n)]})"
+    b = base_name(name)
+    if b == SPAN:
+        nb = [narrow_ext(p) for p in PLANTS]
+        return {key: (min(x[key][0] - x[key][1] for x in nb), max(x[key][0] + x[key][1] for x in nb)) for key, *_ in EXT_MAP}
+    return {key: (c - h, c + h) for key, (c, h) in narrow_ext(b).items()}
 
 
 def _default_width(g: str, p: str) -> tuple:
@@ -130,8 +193,10 @@ def narrow(plant: str) -> dict:
 
 
 def bands(name: str) -> dict:
-    """{plant key: (lo, hi)} in Isaac units (gain / mass / armature scales, delay ms, CoM m, IMU rad): one plant c +- h, or the span"""
+    """{plant key: (lo, hi)} in Isaac units (gain / mass / armature scales, delay ms, CoM m, IMU rad): one plant c +- h, or the span.
+    An extended plant's mapped part = its plant's (the extended keys: ext_bands)."""
     _check(name)
+    name = base_name(name)
     if name == SPAN:
         nb = [narrow(p) for p in PLANTS]
         return {key: (min(b[key][0] - b[key][1] for b in nb), max(b[key][0] + b[key][1] for b in nb)) for key, *_ in MAP}
@@ -150,14 +215,28 @@ def adr_ranges(name: str) -> dict:
         else:
             out[g]["centre"][p] = c
             out[g]["half0"][p] = h
+    if is_ext(name):                                       # + the stick group's viscous damping and the enc group (module doc)
+        e = ext_bands(name)
+        lo, hi = e["damp_scale"]
+        out["stick"] = {"viscous": {"centre": 0.5 * (lo + hi), "half0": 0.5 * (hi - lo), "full": tuple(DAMP_FULL)}}
+        out["enc"] = {"centre": {}, "half0": {}, "half1": ENC_HALF1}
+        for key, _, j, _ in EXT_MAP[1:]:
+            lo, hi = e[key]
+            out["enc"]["centre"][j] = 0.5 * (lo + hi)
+            out["enc"]["half0"][j] = 0.5 * (hi - lo)
     return out
+
+
+def needs(name: str) -> tuple:
+    """the ADR groups a plant centres: GROUPS, + EXT_GROUPS for an extended plant"""
+    return GROUPS + (EXT_GROUPS if is_ext(name) else ())
 
 
 def merge(name: str, user_ranges: dict | None, groups) -> dict:
     """the gene's adr_ranges with the plant's centres / half-widths: every plant group ADR-driven, no (group, key) given twice"""
     _check(name)
-    missing = [g for g in GROUPS if g not in tuple(groups)]
-    assert not missing, f"[plant] adr_plant {name!r} centres {GROUPS}: {missing} not ADR-driven (adr_groups {tuple(groups)})"
+    missing = [g for g in needs(name) if g not in tuple(groups)]
+    assert not missing, f"[plant] adr_plant {name!r} centres {needs(name)}: {missing} not ADR-driven (adr_groups {tuple(groups)})"
     po, user = adr_ranges(name), dict(user_ranges or {})
     clash = sorted(f"{g}.{k}" for g in po for k in po[g] if k in user.get(g, {}))
     assert not clash, f"[plant] adr_plant {name!r} sets {clash}; adr_ranges gives them too: one source per key"
@@ -171,7 +250,11 @@ def provenance(name: str) -> dict:
     """what env.yaml records next to the table: the plant(s), their source files and md5"""
     _check(name)
     one = lambda p: {"plant": p, "source": PLANTS[p]["source"], "md5": PLANTS[p]["md5"]}
-    return {"name": name, "of": [one(p) for p in PLANTS]} if name == SPAN else {"name": name, **one(name)}
+    b = base_name(name)
+    out = {"name": name, "of": [one(p) for p in PLANTS]} if b == SPAN else {"name": name, **one(b)}
+    if is_ext(name):                                       # (a plain plant: exactly as before)
+        out["extended"] = ["damp_scale -> stick.viscous (12 leg joints)", "enc_* -> enc (12 leg joints; torso_joint 0 +- 0.02)"]
+    return out
 
 
 def unmapped_reason(key: str) -> str | None:
@@ -184,9 +267,16 @@ def describe(name: str) -> str:
     """one line per mapped parameter: the plant value(s) and the Isaac band"""
     b = bands(name)
     rows = []
+    src = PLANTS if base_name(name) == SPAN else (base_name(name),)
     for key, g, p, _ in MAP:
-        vals = "/".join(f"{PLANTS[q]['values'][key]:.5g}" for q in (PLANTS if name == SPAN else (name,)))
+        vals = "/".join(f"{PLANTS[q]['values'][key]:.5g}" for q in src)
         rows.append(f"{key} {vals} -> {g}.{re.sub(r'[.*]|_joint', '', p).strip('_')} {b[key][0]:.5g}..{b[key][1]:.5g}")
+    if is_ext(name):
+        e = ext_bands(name)
+        for key, g, p, _ in EXT_MAP:
+            vals = "/".join(f"{EXT_VALUES[q][key]:.5g}" for q in src)
+            w1 = DAMP_FULL if key == "damp_scale" else (0.5 * sum(e[key]) - ENC_HALF1, 0.5 * sum(e[key]) + ENC_HALF1)
+            rows.append(f"{key} {vals} -> {g}.{p.replace('_joint', '')} {e[key][0]:.5g}..{e[key][1]:.5g} (w1 {w1[0]:.4g}..{w1[1]:.4g})")
     return f"{name}: " + "; ".join(rows)
 
 
