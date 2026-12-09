@@ -11,6 +11,9 @@ a job does).
                 delay  S8PlantActuator.delay_steps (one d per env, every actuator group)
                 com    torso_link CoM = its startup CoM + (x, y, 0) (absolute: no random walk), mass AND inertia = default x m (PhysX)
                 misc   leg armature = default x a (PhysX), the IMU mount (roll, pitch) the POLICY's gravity / gyro are read through
+                stick + viscous (2026-12-09, only when the table has it): PhysX joint viscous friction (Nm s/rad) of the 12 leg joints, one
+                       value per env, in the same friction write (without it: viscous 0, as before)
+                enc    (2026-12-09, an extra group) env.encoder_offset of the group's joints (mdp/dr.py: obs + e, target - e)
               Every write is absolute (default x value / startup CoM + value), so a redraw of any env at any time is exact. The PhysX
               properties go through full-size CPU copies read once (_physx): no per-reset full read of every env.
   adr_gate    curriculum term (runs at an episode end BEFORE the event redraws the env): q = the ended episode's mean per-step value of
@@ -49,6 +52,7 @@ __all__ = ["adr_reset", "adr_gate", "adr_count", "get_adr", "find_adr", "live_va
 PROOF_EVERY = 500
 ARM_PREFIX = "armature:"
 TORSO = "torso_link"
+VISCOUS = "viscous"                     # the stick group's damping parameter (robots/h1_2/adr_ranges.py VISCOUS)
 
 
 # ── the state object ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -92,6 +96,12 @@ def _cols(a: AdrState, asset, g: str) -> dict:
         jid = lambda n: asset.find_joints(f"^{n}$")[0][0]
         if g == "stick":
             assert ST._isaac_sim_major() >= 5, "[adr stick] Isaac Sim >= 5 needed: below 5 PhysX reads joint friction as a unitless coefficient"
+            fs = [i for i, n in enumerate(names) if n != VISCOUS]          # the Fs columns (all of them without a viscous parameter)
+            j = [jid(names[i]) for i in fs]
+            legs = [ji for i, ji in zip(fs, j) if names[i] != "torso_joint"]
+            assert VISCOUS not in names or len(legs) == 12, f"[adr stick] viscous damping on the 12 leg joints, found {len(legs)}"
+            a.cache[key] = {"joints": j, "fs": fs, "visc": names.index(VISCOUS) if VISCOUS in names else None, "legs": legs}
+        elif g == "enc":
             a.cache[key] = {"joints": [jid(n) for n in names]}
         elif g == "gain":
             j = [jid(n) for n in names]
@@ -132,15 +142,23 @@ def write_group(env, a: AdrState, g: str, ids: torch.Tensor, vals: torch.Tensor)
     c = _cols(a, asset, g)
     if g == "stick":                    # = mdp.stick.write_stick_friction (Isaac Lab's write_joint_friction_coefficient_to_sim) without its full read
         j, ic, v = c["joints"], ids.cpu(), vals.cpu().float()
+        fs, fs_dev = v[:, c["fs"]], vals[:, c["fs"]]                               # = v, vals without a viscous parameter
         fp = _physx(a, "friction", view.get_dof_friction_properties)               # (N, J, 3): static, dynamic, viscous
-        fp[ic[:, None], j, 0] = a.static_ratio * v
-        fp[ic[:, None], j, 1] = v
+        fp[ic[:, None], j, 0] = a.static_ratio * fs
+        fp[ic[:, None], j, 1] = fs
         fp[ic[:, None], j, 2] = 0.0
+        if c["visc"] is not None:                                                  # the 12 leg joints' passive damping, Nm s/rad
+            fp[ic[:, None], c["legs"], 2] = v[:, c["visc"]].unsqueeze(1)
         view.set_dof_friction_properties(fp, indices=ic)
         d = asset.data
-        d.joint_friction_coeff[ids[:, None], j] = a.static_ratio * vals
-        d.joint_dynamic_friction_coeff[ids[:, None], j] = vals
+        d.joint_friction_coeff[ids[:, None], j] = a.static_ratio * fs_dev
+        d.joint_dynamic_friction_coeff[ids[:, None], j] = fs_dev
         d.joint_viscous_friction_coeff[ids[:, None], j] = 0.0
+        if c["visc"] is not None:
+            d.joint_viscous_friction_coeff[ids[:, None], c["legs"]] = vals[:, c["visc"]].unsqueeze(1)
+    elif g == "enc":                    # the encoder offsets the policy's observation and target carry (mdp/dr.py), absolute
+        from .dr import encoder_offset_buffer
+        encoder_offset_buffer(env, a.asset_name)[ids[:, None], c["joints"]] = vals
     elif g == "gain":                   # s8's dr_gain: kp AND kd = default x g; only the actuator groups holding table joints
         gain = torch.ones(len(ids), asset.num_joints, device=env.device)
         gain[:, c["joints"]] = vals
@@ -185,7 +203,16 @@ def live_values(env, a: AdrState, g: str, ids: torch.Tensor) -> torch.Tensor:
     c = _cols(a, asset, g)
     ic = ids.cpu()
     if g == "stick":
-        return ST.stick_live_fs(asset, c["joints"])[ic, :, 1].to(env.device)
+        fp = ST.stick_live_fs(asset)[ic]
+        out = torch.zeros(len(ids), len(a.params[g]))
+        out[:, c["fs"]] = fp[:, c["joints"], 1]
+        if c["visc"] is not None:                       # the 12 legs carry one value: the one farthest from their mean shows a split
+            vl = fp[:, c["legs"], 2]
+            out[:, c["visc"]] = torch.gather(vl, 1, (vl - vl.mean(dim=1, keepdim=True)).abs().argmax(dim=1, keepdim=True)).squeeze(1)
+        return out.to(env.device)
+    if g == "enc":
+        from .dr import encoder_offset_buffer
+        return encoder_offset_buffer(env, a.asset_name)[ids][:, c["joints"]].clone()
     if g == "gain":
         kp = torch.zeros(len(ids), asset.num_joints, device=env.device)
         for act in asset.actuators.values():

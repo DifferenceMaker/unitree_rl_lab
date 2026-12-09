@@ -101,6 +101,25 @@ def _prepare_plant(cfg, groups, table: dict):
         assert not P.projected_gravity.params and not P.base_ang_vel.params, "[adr misc] no params on the policy's gravity / gyro underneath"
         P.projected_gravity.func = mdp.projected_gravity_imu_mount_env
         P.base_ang_vel.func = mdp.base_ang_vel_imu_mount_env
+    if "enc" in groups:
+        # (2026-12-09) the ADR's enc group IS the encoder band: the trunk's reset event and every ladder writing it go, so that
+        # env.encoder_offset has ONE writer (s8's dr_enc_ankle > 0 next to the enc group is refused by adr_ranges.check_settings)
+        from unitree_rl_lab.tasks.locomotion.mdp.lm7l import ArmGravityFFEncJointPositionAction
+        ev = getattr(cfg.events, "encoder_offset", None)
+        assert ev is not None and ev.func is mdp.randomize_encoder_offset and ev.mode == "reset", \
+            "[adr enc] the trunk's reset encoder event underneath"
+        assert cfg.observations.policy.joint_pos_rel.func is mdp.joint_pos_rel_encoder, "[adr enc] the policy observes q + e"
+        acts = [n for n, t in vars(cfg.actions).items() if t is not None and getattr(t, "class_type", None) is not None]
+        assert acts and all(issubclass(getattr(cfg.actions, n).class_type, (mdp.RobustJointPositionAction, ArmGravityFFEncJointPositionAction))
+                            for n in acts), f"[adr enc] the action term(s) {acts} apply the target - e"
+        lad = [n for n, t in vars(cfg.curriculum).items() if t is not None and (t.params or {}).get("event_term_name") == "encoder_offset"]
+        for n in lad:
+            delattr(cfg.curriculum, n)
+        delattr(cfg.events, "encoder_offset")
+        other = [n for n, t in vars(cfg.events).items() if t is not None and t.func is mdp.randomize_encoder_offset]
+        assert not other, f"[adr enc] another encoder event {other}: two writers of env.encoder_offset"
+        print(f"[adr] enc: the trunk's encoder event (per joint +-{ev.params.get('offset_range_per_joint') or ev.params['offset_range']}) "
+              f"and its ladder(s) {lad} REMOVED: the ADR enc group draws env.encoder_offset", flush=True)
 
 
 def gene_adr(cfg, groups, init: dict, table: dict, settings: dict, track_term: str, static_ratio: float, restore: bool,

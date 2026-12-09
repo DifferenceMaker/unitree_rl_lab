@@ -29,8 +29,15 @@ misc   leg armature scale (12 joints, PhysX); IMU mount roll / pitch (rad, seen 
 Every centre / half-width / full range is a gene keyword (adr_env_cfg.study_s8_adr(adr_ranges={group: {key: value}})); the keys and their
 defaults are DEFAULTS below. The gain centre and half-width are one number for all 12 leg joints (the default) OR, since 2026-12-09, a
 {joint regex: number} over exactly the full range's three regexes (hip / knee / ankle: a fitted plant's per-group motor gain,
-fitted_plants.py); one number gives the same table as before, bit for bit. The encoder band is NOT an ADR group: it keeps its own ladder
-(s8's dr_enc_ankle, lm7t's per-joint ladder).
+fitted_plants.py); one number gives the same table as before, bit for bit. The encoder band is NOT one of the five default groups: it
+keeps its own ladder (s8's dr_enc_ankle, lm7t's per-joint ladder) unless a row names the EXTRA group below.
+
+EXTRA (2026-12-09, never in the default adr_groups; an extended fitted plant, fitted_plants "<plant>_x", requires them):
+stick  + "viscous": PhysX joint viscous friction (Nm s/rad) of the 12 leg joints,     DEFAULTS stick.viscous None = no such parameter
+         one value per env (passive damping, MuJoCo's joint damping)                  (the stick table exactly as before)
+enc    encoder zero offset (rad) of the 13 leg + torso joints = env.encoder_offset      centre +- half0 per joint     centre +- half1
+       (mdp/dr.py: the policy observes q + e, its target is applied - e); REPLACES the trunk's encoder event and ladder
+       (adr_env_cfg._prepare_plant), refused with s8's dr_enc_ankle > 0
 """
 import importlib.util
 import os
@@ -49,13 +56,17 @@ except ImportError:                                     # loaded by path (the te
     RS = _load("stick_ranges")
 
 GROUPS = ("stick", "gain", "delay", "com", "misc")
+EXTRA_GROUPS = ("enc",)                                  # module doc, EXTRA: only when a row names them
+ALL_GROUPS = GROUPS + EXTRA_GROUPS
 SIDES = ("lo", "hi")
-S8_LEVER = {"gain": "dr_gain", "delay": "dr_delay", "com": "dr_com", "misc": "dr_misc"}   # the s8 scale each group replaces
+S8_LEVER = {"gain": "dr_gain", "delay": "dr_delay", "com": "dr_com", "misc": "dr_misc", "enc": "dr_enc_ankle"}   # the s8 scale each group replaces
 LEG_JOINTS = tuple(j for j in RS.LEGS_TORSO if j != "torso_joint")                      # the 12 leg joints (exact names)
 ARM_PREFIX = "armature:"
+VISCOUS = "viscous"                                      # the stick group's damping parameter (mdp/adr.py reads the same name)
 
 DEFAULTS = {
-    "stick": {"centre": "side", "half0": 0.10, "half1": 0.50},
+    "stick": {"centre": "side", "half0": 0.10, "half1": 0.50, VISCOUS: None},
+    "enc": {"centre": {j: 0.0 for j in RS.LEGS_TORSO}, "half0": {j: 0.02 for j in RS.LEGS_TORSO}, "half1": 0.05},
     "gain": {"centre": 0.97, "half0": 0.03, "full": dict(R8.GAIN_FULL)},
     "delay": {"centre_ms": 7.5, "half0_ms": 1.0, "full_ms": (0.0, 15.0)},
     "com": {"centre": {"com_x": 0.015, "com_y": 0.0, "mass": 0.965},
@@ -107,7 +118,20 @@ def group_table(group: str, spec: dict, dt: float = 0.005) -> dict:
     if group == "stick":
         h0, h1 = float(spec["half0"]), float(spec["half1"])
         assert 0.0 <= h0 <= h1 < 1.0, f"[adr] stick half-widths 0 <= half0 <= half1 < 1, got {h0}, {h1}"
-        return {j: [_r(f * (1 - h0)), _r(f * (1 + h0)), _r(f * (1 - h1)), _r(f * (1 + h1))] for j, f in RS.centre_table(spec["centre"]).items()}
+        out = {j: [_r(f * (1 - h0)), _r(f * (1 + h0)), _r(f * (1 - h1)), _r(f * (1 + h1))] for j, f in RS.centre_table(spec["centre"]).items()}
+        v = spec.get(VISCOUS)
+        if v is not None:                                # the leg joints' viscous damping (module doc, EXTRA); None = the table as before
+            assert set(v) == {"centre", "half0", "full"}, f"[adr] stick.{VISCOUS}: keys centre / half0 / full, got {sorted(v)}"
+            out[VISCOUS] = _nested(float(v["centre"]), float(v["half0"]), tuple(v["full"]))
+        return out
+    if group == "enc":
+        h1 = float(spec["half1"])
+        out = {}
+        for j in RS.LEGS_TORSO:
+            c, h0 = float(spec["centre"][j]), float(spec["half0"][j])
+            assert 0.0 <= h0 <= h1, f"[adr] enc {j}: 0 <= half0 {h0} <= half1 {h1}"
+            out[j] = [_r(c - h0), _r(c + h0), _r(c - h1), _r(c + h1)]
+        return out
     if group == "gain":
         out = {}
         for j in LEG_JOINTS:
@@ -133,7 +157,7 @@ def group_table(group: str, spec: dict, dt: float = 0.005) -> dict:
 
 def table(groups=GROUPS, overrides: dict | None = None, dt: float = 0.005) -> dict:
     """{group: {parameter: [lo0, hi0, lo1, hi1]}} for the ADR groups, checked (check_table)"""
-    assert set(groups) <= set(GROUPS), f"[adr] unknown groups {sorted(set(groups) - set(GROUPS))} (one of {GROUPS})"
+    assert set(groups) <= set(ALL_GROUPS), f"[adr] unknown groups {sorted(set(groups) - set(ALL_GROUPS))} (one of {ALL_GROUPS})"
     spec = merged(overrides)
     t = {g: group_table(g, spec[g], dt) for g in groups}
     check_table(t)
@@ -190,7 +214,7 @@ def check_settings(groups, init: dict | None, s8_scales: dict, stick_scale, stic
     the stick gene's scale as given (None = not given)."""
     groups = tuple(groups)
     assert groups, "[adr] adr_groups is empty: use adr=False for no ADR"
-    assert len(set(groups)) == len(groups) and set(groups) <= set(GROUPS), f"[adr] adr_groups {groups}: distinct names from {GROUPS}"
+    assert len(set(groups)) == len(groups) and set(groups) <= set(ALL_GROUPS), f"[adr] adr_groups {groups}: distinct names from {ALL_GROUPS}"
     p = {**SETTINGS, **st}
     assert set(p) == set(SETTINGS), f"[adr] unknown settings {sorted(set(p) - set(SETTINGS))}"
     assert 0.0 < float(p["p_boundary"]) < 1.0, f"[adr] p_boundary in (0, 1) (the nominal envs are the gate's reference), got {p['p_boundary']}"
