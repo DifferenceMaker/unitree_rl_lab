@@ -6,6 +6,10 @@ s8_hist_env_cfg.study_s8_hist), so two of them cannot be called on one cfg. This
     study_s8_sr(cfg, stick=True, stick_centre="pair_mean", **s8 levers)         + stick friction, band x0.7-1.3 about the L/R mean
     study_s8_sr(cfg, history_length=5, **s8 levers)                             + the policy's last 5 frames (90 -> 450 inputs)
     study_s8_sr(cfg, stick=True, adr=True, adr_groups=("stick",), **s8 levers)  stick friction whose band ADR widens (w 0 -> 1)
+    study_s8_sr(cfg, stick=True, stick_centre="side", adr=True, adr_plant="g3", **s8 levers with dr_gain / dr_delay / dr_com / dr_misc 0)
+                                                                                (2026-12-09) gain / delay / CoM / armature / IMU bands centred
+                                                                                on a fitted plant ("n3best", "g3", "span"; fitted_plants.py),
+                                                                                friction the gantry's per side
 
 ORDER: the plant first, through the chain adr_env_cfg already builds (study_s8 -> stick gene -> ADR), the observation history last.
 gene_obs_history only sets observations.policy.history_length / flatten_history_dim; ADR's misc group swaps a policy term's func, never

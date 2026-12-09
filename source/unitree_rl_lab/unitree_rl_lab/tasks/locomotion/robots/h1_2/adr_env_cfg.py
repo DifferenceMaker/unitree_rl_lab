@@ -6,6 +6,11 @@ scripts/stick/dump_env_cfg.py, byte-identical env.yaml). The mechanism: mdp/adr.
                                                        rewards; the encoder band keeps its own ladder (s8's dr_enc_ankle)
     study_s8_adr(cfg, adr_groups=("stick", "delay"), adr_init={"stick": 0.2})
     study_s8_adr(cfg, adr_ranges={"delay": {"centre_ms": 8.0}}, dr_enc_ankle=0.5, lin_l1_w=-5.0)   any study_s8 / study_s8_stick keyword
+    study_s8_adr(cfg, adr_plant="g3", stick_centre="side")    (2026-12-09) the w = 0 bands of gain / delay / com / misc centred on a
+                                                       FITTED PLANT ("n3best", "g3", or "span" = the hull of both): fitted_plants.py.
+                                                       The four groups must be ADR-driven; the plant sets their centre / half0 keys (an
+                                                       adr_ranges key it sets too is refused); friction stays the gantry's (the stick
+                                                       group or the stick gene, untouched). env.yaml records it: events.adr.params.plant
 
 Job line (the queue's edit_raw):
     __import__("unitree_rl_lab.tasks.locomotion.robots.h1_2.adr_env_cfg", fromlist=["x"]).study_s8_adr(self)
@@ -30,10 +35,11 @@ from unitree_rl_lab.tasks.locomotion import mdp
 from unitree_rl_lab.tasks.locomotion.mdp import adr as ADR
 
 from . import adr_ranges as RA
+from . import fitted_plants as FP
 
 EVENT = "adr"
 ADR_DEFAULTS = dict(adr_groups=RA.GROUPS, adr_init=None, adr_ranges=None, adr_track_term="track_lin_vel_xy", adr_restore=True,
-                    **{f"adr_{k}": v for k, v in RA.SETTINGS.items()})
+                    adr_plant=None, **{f"adr_{k}": v for k, v in RA.SETTINGS.items()})
 
 
 def _check_track_term(cfg, term: str):
@@ -72,14 +78,19 @@ def _prepare_plant(cfg, groups, table: dict):
         P.base_ang_vel.func = mdp.base_ang_vel_imu_mount_env
 
 
-def gene_adr(cfg, groups, init: dict, table: dict, settings: dict, track_term: str, static_ratio: float, restore: bool):
+def gene_adr(cfg, groups, init: dict, table: dict, settings: dict, track_term: str, static_ratio: float, restore: bool,
+             plant: str | None = None):
     """add events.adr + curriculum.adr (module doc) on a cfg whose ADR groups are otherwise OFF"""
     assert getattr(cfg.events, EVENT, None) is None and getattr(cfg.curriculum, EVENT, None) is None, "[adr] events / curriculum.adr exist"
     _check_track_term(cfg, track_term)
     _prepare_plant(cfg, groups, table)
-    setattr(cfg.events, EVENT, EventTerm(func=ADR.adr_reset, mode="reset", params={
-        "groups": list(groups), "table": table, "init": dict(init), "settings": dict(settings), "track_term": track_term,
-        "static_ratio": float(static_ratio), "restore": bool(restore), "asset_cfg": SceneEntityCfg("robot")}))
+    params = {"groups": list(groups), "table": table, "init": dict(init), "settings": dict(settings), "track_term": track_term,
+              "static_ratio": float(static_ratio), "restore": bool(restore), "asset_cfg": SceneEntityCfg("robot")}
+    if plant is not None:                                  # provenance only (no plant: the params, and env.yaml, exactly as before)
+        params["plant"] = FP.provenance(plant)
+        print(f"[adr] fitted plant {plant!r}: the w = 0 bands of {list(FP.GROUPS)} centred on it ({FP.provenance(plant)}):\n"
+              + FP.describe(plant).replace("; ", "\n  "), flush=True)
+    setattr(cfg.events, EVENT, EventTerm(func=ADR.adr_reset, mode="reset", params=params))
     setattr(cfg.curriculum, EVENT, CurrTerm(func=ADR.adr_gate, params={"event_term_name": EVENT}))
     if "com" in groups:                  # the reset-time mass events (add_hand_payload) run AFTER events.adr: they read PhysX fresh, so the
         moved = []                       # ADR's cached mass / inertia rows (mdp/adr.py _physx) never overwrite their wrists
@@ -99,13 +110,15 @@ def study_s8_adr(cfg, adr: bool = True, adr_groups=RA.GROUPS, adr_init: dict | N
                  adr_track_term: str = "track_lin_vel_xy", adr_restore: bool = True, adr_p_boundary: float = RA.SETTINGS["p_boundary"],
                  adr_rho: float = RA.SETTINGS["rho"], adr_n_buffer: int = RA.SETTINGS["n_buffer"], adr_t_hi: float = RA.SETTINGS["t_hi"],
                  adr_t_lo: float = RA.SETTINGS["t_lo"], adr_delta: float = RA.SETTINGS["delta"], adr_w_min: float = RA.SETTINGS["w_min"],
-                 adr_w_max: float = RA.SETTINGS["w_max"], adr_nominal_window: int = RA.SETTINGS["nominal_window"], **stick_kwargs):
+                 adr_w_max: float = RA.SETTINGS["w_max"], adr_nominal_window: int = RA.SETTINGS["nominal_window"],
+                 adr_plant: str | None = None, **stick_kwargs):
     """study_s8_stick(cfg, **stick_kwargs) (the s8 gene + the stick gene, unchanged) + ADR over adr_groups (module doc)"""
     from .stick_env_cfg import study_s8_stick
 
     given = dict(adr_groups=adr_groups, adr_init=adr_init, adr_ranges=adr_ranges, adr_track_term=adr_track_term, adr_restore=adr_restore,
                  adr_p_boundary=adr_p_boundary, adr_rho=adr_rho, adr_n_buffer=adr_n_buffer, adr_t_hi=adr_t_hi, adr_t_lo=adr_t_lo,
-                 adr_delta=adr_delta, adr_w_min=adr_w_min, adr_w_max=adr_w_max, adr_nominal_window=adr_nominal_window)
+                 adr_delta=adr_delta, adr_w_min=adr_w_min, adr_w_max=adr_w_max, adr_nominal_window=adr_nominal_window,
+                 adr_plant=adr_plant)
     if not adr:
         moved = {k: v for k, v in given.items() if v != ADR_DEFAULTS[k] and not (k == "adr_groups" and tuple(v) == RA.GROUPS)}
         assert not moved, f"[adr] adr=False with ADR settings {moved}: contradictory (drop them or set adr=True)"
@@ -117,6 +130,8 @@ def study_s8_adr(cfg, adr: bool = True, adr_groups=RA.GROUPS, adr_init: dict | N
     kw = dict(stick_kwargs)
     if "stick" in groups:
         kw["stick_scale"] = 0.0                            # the ADR owns the friction: the stick gene's fixed band stays off
+    if adr_plant is not None:                              # the fitted plant's centres / half-widths (refusals: fitted_plants.merge)
+        adr_ranges = FP.merge(adr_plant, adr_ranges, groups)
     study_s8_stick(cfg, **kw)
     spec = RA.merged(adr_ranges)
     if "stick" in groups:                                  # the friction centre: adr_ranges["stick"]["centre"] or stick_centre, not both
@@ -125,4 +140,4 @@ def study_s8_adr(cfg, adr: bool = True, adr_groups=RA.GROUPS, adr_init: dict | N
         spec["stick"]["centre"] = c_ar or c_kw or spec["stick"]["centre"]
     table = {g: RA.group_table(g, spec[g], float(cfg.sim.dt)) for g in groups}
     RA.check_table(table)
-    gene_adr(cfg, groups, init, table, settings, adr_track_term, float(kw.get("stick_static_ratio", 1.0)), adr_restore)
+    gene_adr(cfg, groups, init, table, settings, adr_track_term, float(kw.get("stick_static_ratio", 1.0)), adr_restore, adr_plant)

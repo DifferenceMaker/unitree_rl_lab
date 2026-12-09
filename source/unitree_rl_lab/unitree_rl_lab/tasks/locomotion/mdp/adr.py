@@ -202,8 +202,9 @@ def live_values(env, a: AdrState, g: str, ids: torch.Tensor) -> torch.Tensor:
 
 # ── the event and the curriculum term ──────────────────────────────────────────────────────────────────────────────────────────────
 def adr_reset(env, env_ids, groups: list, table: dict, init: dict, settings: dict, track_term: str = "track_lin_vel_xy",
-              static_ratio: float = 1.0, restore: bool = True, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
-    """reset event: tag + draw + write every ADR group for the resetting envs (module doc). The parameters are read by get_adr once."""
+              static_ratio: float = 1.0, restore: bool = True, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"), plant: dict | None = None):
+    """reset event: tag + draw + write every ADR group for the resetting envs (module doc). The parameters are read by get_adr once.
+    plant = provenance only (the fitted plant the table was centred on, robots/h1_2/fitted_plants.py; nothing reads it)."""
     a = get_adr(env)
     ids = _ids(env, env_ids)
     valid = env.episode_length_buf[ids] > 0                    # 0 = the initial env.reset() (or a redraw before the first step)
