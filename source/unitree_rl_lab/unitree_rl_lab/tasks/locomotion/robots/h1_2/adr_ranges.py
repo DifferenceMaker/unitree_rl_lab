@@ -27,7 +27,10 @@ misc   leg armature scale (12 joints, PhysX); IMU mount roll / pitch (rad, seen 
        (fits armature 1.107, pitch -0.0185..-0.0176; roll centred on 0 as in s8)                                             pitch -0.035 .. 0
 
 Every centre / half-width / full range is a gene keyword (adr_env_cfg.study_s8_adr(adr_ranges={group: {key: value}})); the keys and their
-defaults are DEFAULTS below. The encoder band is NOT an ADR group: it keeps its own ladder (s8's dr_enc_ankle, lm7t's per-joint ladder).
+defaults are DEFAULTS below. The gain centre and half-width are one number for all 12 leg joints (the default) OR, since 2026-12-09, a
+{joint regex: number} over exactly the full range's three regexes (hip / knee / ankle: a fitted plant's per-group motor gain,
+fitted_plants.py); one number gives the same table as before, bit for bit. The encoder band is NOT an ADR group: it keeps its own ladder
+(s8's dr_enc_ankle, lm7t's per-joint ladder).
 """
 import importlib.util
 import os
@@ -75,6 +78,14 @@ def _nested(c: float, h0: float, full: tuple) -> list:
     return [_r(lo0), _r(hi0), _r(min(float(full[0]), lo0)), _r(max(float(full[1]), hi0))]
 
 
+def _per_regex(v, regex: str, regexes) -> float:
+    """a gain centre / half-width: one number for every leg joint, or {joint regex: number} naming exactly the full range's regexes"""
+    if isinstance(v, dict):
+        assert set(v) == set(regexes), f"[adr] gain: per-regex values {sorted(v)} must name exactly the full range's regexes {sorted(regexes)}"
+        return float(v[regex])
+    return float(v)
+
+
 def merged(overrides: dict | None = None) -> dict:
     """DEFAULTS with the gene's adr_ranges overrides (one level deep per group; unknown groups / keys refused)"""
     out = {g: {k: (dict(v) if isinstance(v, dict) else v) for k, v in d.items()} for g, d in DEFAULTS.items()}
@@ -102,7 +113,8 @@ def group_table(group: str, spec: dict, dt: float = 0.005) -> dict:
         for j in LEG_JOINTS:
             hit = [r for r in spec["full"] if re.fullmatch(r, j)]
             assert len(hit) == 1, f"[adr] gain: joint {j} matched by {hit} of {list(spec['full'])} (exactly one regex per leg joint)"
-            out[j] = _nested(float(spec["centre"]), float(spec["half0"]), spec["full"][hit[0]])
+            c, h0 = (_per_regex(spec[k], hit[0], spec["full"]) for k in ("centre", "half0"))
+            out[j] = _nested(c, h0, spec["full"][hit[0]])
         return out
     if group == "delay":
         ms = 1e3 * float(dt)
