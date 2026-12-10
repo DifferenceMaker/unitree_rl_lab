@@ -17,13 +17,17 @@ package (isaaclab, the s8 gene and mdp/adr.py stubbed). Checks:
      writes at the first physics step of each control step; installed once; refused on Isaac Sim 4.
   5. the gene on a stub cfg: its base = the stick event or the ADR's stick group (their static_ratio), refused with none / both / twice /
      an unknown period or read; study_s8_stick(stick_load=True) adds events.stick_load after events.stick_friction; study_s8_adr(...,
-     stick_load=True) after events.adr (study_s8 never sees a stick_load keyword); a stick_load_* setting with stick_load=False refused.
+     stick_load=True) after events.adr (study_s8 never sees a stick_load keyword); a stick_load_* setting with stick_load=False refused;
+     the three edit lines of scripts/stick/speed_load.py (sr1_stick_hist_adr's line through sr_env_cfg.study_s8_sr, + nothing /
+     stick_load physics / control; read from its source, not run) build: no load event / the event with that period on the ADR base.
   6. DEFAULT OFF: the cfg the existing calls build (gene_stick_friction, study_s8_stick, study_s8_adr incl. the quantile rule and
-     adr=False) dumped canonically (every attribute in order, every function by module + name) -> md5 = the pins taken with the tree
-     of 2bcc0f5 (before this change): python3 scripts/test_stick_load.py --pins-only --pkg <that tree's tasks/locomotion>.
+     adr=False, and study_s8_sr with the speed script's recipe) dumped canonically (every attribute in order, every function by module
+     + name) -> md5 = the pins taken with the tree of 2bcc0f5 (before this change): python3 scripts/test_stick_load.py --pins-only --pkg
+     <that tree's tasks/locomotion>.
 Usage: python -I scripts/test_stick_load.py   (any python with torch)   -> "ALL PASS"
 """
 import argparse
+import ast
 import hashlib
 import importlib
 import json
@@ -36,6 +40,7 @@ import torch
 
 REPO = Path(__file__).resolve().parents[1]
 PKG = REPO / "source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion"
+SPEED = REPO / "scripts/stick/speed_load.py"
 FAILS = []
 DT = 0.005
 SIM_VERSION = [5]
@@ -49,6 +54,7 @@ PINS = {
     "study_s8_adr(stick, side)": "8aac912e42e48b4484362147a1816fdd",
     "study_s8_adr(stick, side, quantile)": "17551255b8d101b972c119108f00b9fc",
     "study_s8_adr(adr=False)": "3e35653227b8f0b380ca9745b504442c",
+    "study_s8_sr(sr1_stick_hist_adr line)": "6ff22f273d8c1c1da31ed79a9fbb1c4e",
 }
 
 
@@ -101,7 +107,9 @@ def load(pkg: Path):
         cfg.s8_calls.append(dict(kw))
     s8.study_s8 = study_s8
     s8._plant_actuators = lambda cfg: {}                                          # adr_env_cfg._prepare_plant imports it (delay group only)
-    sys.modules.update({adr.__name__: adr, s8.__name__: s8})
+    hist = types.ModuleType("unitree_rl_lab.tasks.locomotion.robots.h1_2.s8_hist_env_cfg")    # sr_env_cfg's history gene
+    hist.gene_obs_history = lambda cfg, history_length=5: setattr(cfg, "history", int(history_length))
+    sys.modules.update({adr.__name__: adr, s8.__name__: s8, hist.__name__: hist})
     pk["unitree_rl_lab.tasks.locomotion.mdp"].adr = adr
     imp = importlib.import_module
     st = imp("unitree_rl_lab.tasks.locomotion.mdp.stick")
@@ -429,6 +437,23 @@ def stub_cfg():
                            rewards=SimpleNamespace(track_lin_vel_xy=track), sim=SimpleNamespace(dt=0.005), s8_calls=[])
 
 
+def speed_edits() -> dict:
+    """the speed script's edit line per variant, from its module-level string constants (the script itself starts the simulator)"""
+    tree = ast.parse(SPEED.read_text())
+    keep = [n for n in tree.body if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+            and n.targets[0].id in ("S8_T41", "RECIPE", "LOAD", "GENE")]
+    ns = {}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), str(SPEED), "exec"), ns)
+    return {v: ns["GENE"].format(ns["RECIPE"] + ns["LOAD"][v]) for v in ns["LOAD"]}
+
+
+def build(edit: str):
+    """one edit_raw line on a fresh stub cfg, as the task's __post_init__ applies it (self = the cfg)"""
+    cfg = stub_cfg()
+    eval(edit, {"self": cfg})
+    return cfg
+
+
 def event_names(cfg):
     return [k for k, v in vars(cfg.events).items() if v is not None]
 
@@ -477,6 +502,17 @@ def test_gene(G, GA, RL, SL):
           f"refused ({sum(bad)}/{len(bad)}): no base friction, the stick event AND the ADR's stick group, a second call, period 'step', read "
           "'median', stick_load_band with stick_load off, stick_load with stick_scale 0 and no ADR; accepted: the stick event next to an ADR "
           "without the stick group")
+    ed = speed_edits()
+    c = {v: build(e) for v, e in ed.items()}
+    s8kw = c["off"].s8_calls
+    ok_load = all(event_names(c[v])[-2:] == ["adr", "stick_load"] and c[v].events.stick_load.params["period"] == v
+                  and c[v].events.stick_load.params["static_ratio"] == c[v].events.adr.params["static_ratio"] for v in ("physics", "control"))
+    check(sorted(ed) == ["control", "off", "physics"] and getattr(c["off"].events, "stick_load", None) is None
+          and event_names(c["off"])[-1] == "adr" and ok_load and all(c[v].history == 5 for v in c)
+          and len(s8kw) == 1 and s8kw[0]["dr_fric"] == 0.0 and not any(k.startswith(("stick", "adr")) for k in s8kw[0])
+          and all(c[v].s8_calls == s8kw for v in c),
+          "speed_load.py's three edit lines through study_s8_sr: off = no load event (ADR last); physics / control = events.stick_load with "
+          "that period after events.adr, the ADR's static_ratio; history 5; study_s8 gets the s8 levers only (dr_fric 0: one friction law)")
     check(G.LOAD_KEYS == ("stick_load", "stick_load_band", "stick_load_read", "stick_load_period")
           and tuple(G.gene_stick_load.__defaults__[0]) == RL.BAND,
           "the option keywords stick_load / _band / _read / _period; the gene's default band = stick_load_ranges.BAND")
@@ -512,6 +548,7 @@ def pin_calls(G, GA):
         "study_s8_adr(stick, side)": lambda c: GA.study_s8_adr(c, adr_groups=("stick",), stick_centre="side", dr_gain=0.86),
         "study_s8_adr(stick, side, quantile)": lambda c: GA.study_s8_adr(c, adr_groups=("stick",), stick_centre="side", adr_rule="quantile"),
         "study_s8_adr(adr=False)": lambda c: GA.study_s8_adr(c, adr=False, dr_gain=0.3),
+        "study_s8_sr(sr1_stick_hist_adr line)": lambda c: eval(speed_edits()["off"], {"self": c}),
     }
     out = {}
     for name, fn in calls.items():
@@ -536,6 +573,11 @@ def test_default_off(G, GA):
     check(md5(on) != PINS["study_s8_adr(stick, side)"] and md5(off0) == PINS["study_s8_adr(stick, side)"] == md5(cut),
           "the dump sees the load term: study_s8_adr(stick, side) with stick_load=True differs from the pin, with stick_load=False equals it, "
           "and with the load event removed again equals it (the load gene changes nothing else)")
+    sr = {v: build(e) for v, e in speed_edits().items()}
+    for v in ("physics", "control"):
+        delattr(sr[v].events, "stick_load")
+    check(all(md5(c) == PINS["study_s8_sr(sr1_stick_hist_adr line)"] for c in sr.values()),
+          "speed_load.py's physics / control cfgs with events.stick_load removed = its off cfg = the sr pin of 2bcc0f5")
 
 
 def main():
