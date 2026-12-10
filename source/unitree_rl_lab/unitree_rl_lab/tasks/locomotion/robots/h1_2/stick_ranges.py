@@ -14,8 +14,16 @@ robot 31.9 mrad = (tau_c + kd v) / kp = (1.19 + 2 x 0.05) / 40 = 32 mrad).
     hip roll       1.55    1.69
     knee           1.97    2.39
     ankle pitch    1.19    1.33
-    ankle roll     0.83    0.74
+    ankle roll     1.11    0.99    <- UPDATED 2026-12-10 (was 0.83 / 0.74), see below
     torso          3.16
+
+ANKLE ROLL RE-MEASURED 2026-12-10 (~/robot_recordings/gantry_2026-12-10, joint_excite.py --tri-only --amp 0.10 --center 0.0, three
+periods). On 2026-12-07 the stroke was +-0.05 rad and the joint travelled only 0.045 / 0.051 rad of the 0.10 commanded, moving the
+commanded way 55 % / 24 % of the time: a joint that mostly sticks reads LOW (up - down is taken on samples where it does not slide).
+With +-0.10 rad it travelled 0.140 (L) / 0.155 (R) rad of 0.20. Values = tau_c on the samples where the joint moves the commanded
+way (for a joint that slides the whole stroke this equals the plain triangle: knees 1.97 / 1.98, 2.39 / 2.46): L 1.11, R 0.99 Nm
+(all samples: 1.00 / 0.93; the 12-07 recordings read the same way: 0.98 / 1.11). The right ankle sticks more (37 % vs 72 % moving).
+Every run trained before this date (sr1, sr2) drew its ankle-roll band about 0.83 / 0.74.
 
 MODES (one per env per joint value Fs, left and right ALWAYS separate draws):
     band    Fs ~ U(s lo F_j, s hi F_j): a band (lo, hi) around each joint's own measured value F_j (default x0.7 .. x1.3), times
@@ -28,13 +36,13 @@ LEGS_TORSO = ("left_hip_yaw_joint", "left_hip_pitch_joint", "left_hip_roll_joint
               "left_ankle_roll_joint", "right_hip_yaw_joint", "right_hip_pitch_joint", "right_hip_roll_joint", "right_knee_joint",
               "right_ankle_pitch_joint", "right_ankle_roll_joint", "torso_joint")
 
-MEASURED = {                                     # Nm, triangle tau_c on the gantry 2026-12-07 (module doc)
+MEASURED = {                                     # Nm, triangle tau_c on the gantry 2026-12-07; ankle roll 2026-12-10 (module doc)
     "left_hip_yaw_joint": 1.96, "right_hip_yaw_joint": 2.51,
     "left_hip_pitch_joint": 2.33, "right_hip_pitch_joint": 1.56,
     "left_hip_roll_joint": 1.55, "right_hip_roll_joint": 1.69,
     "left_knee_joint": 1.97, "right_knee_joint": 2.39,
     "left_ankle_pitch_joint": 1.19, "right_ankle_pitch_joint": 1.33,
-    "left_ankle_roll_joint": 0.83, "right_ankle_roll_joint": 0.74,
+    "left_ankle_roll_joint": 1.11, "right_ankle_roll_joint": 0.99,   # re-measured 2026-12-10 with a 0.20 rad stroke (was 0.83 / 0.74; module doc)
     "torso_joint": 3.16,
 }
 BAND = (0.7, 1.3)                                # the default band around each measured value

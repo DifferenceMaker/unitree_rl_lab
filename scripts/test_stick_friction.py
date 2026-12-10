@@ -151,11 +151,11 @@ def test_law(st):
 def test_ranges(R):
     print("2. stick_ranges")
     want = {"hip_yaw": (1.96, 2.51), "hip_pitch": (2.33, 1.56), "hip_roll": (1.55, 1.69), "knee": (1.97, 2.39),
-            "ankle_pitch": (1.19, 1.33), "ankle_roll": (0.83, 0.74)}
+            "ankle_pitch": (1.19, 1.33), "ankle_roll": (1.11, 0.99)}   # ankle roll: the 2026-12-10 re-measurement
     ok = len(R.MEASURED) == 13 and R.MEASURED["torso_joint"] == 3.16
     for j, (l, r) in want.items():
         ok &= R.MEASURED[f"left_{j}_joint"] == l and R.MEASURED[f"right_{j}_joint"] == r
-    check(ok, "MEASURED = the gantry table of 2026-12-07 (12 leg joints left / right + the torso, Nm)")
+    check(ok, "MEASURED = the gantry table of 2026-12-07, ankle roll of 2026-12-10 (12 leg joints left / right + the torso, Nm)")
     b = R.band_ranges()
     check(all(abs(b[j][0] - 0.7 * f) < 1e-6 and abs(b[j][1] - 1.3 * f) < 1e-6 for j, f in R.MEASURED.items()),
           f"band x0.7-1.3 about each side's own value (left ankle pitch {b['left_ankle_pitch_joint']}, right {b['right_ankle_pitch_joint']})")
