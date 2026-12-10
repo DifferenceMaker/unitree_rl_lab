@@ -50,8 +50,10 @@ BANK = 'self.events.reset_pose_bank.params.__setitem__("bank", "balance_p16c_sw_
 GENE = '__import__("unitree_rl_lab.tasks.locomotion.robots.h1_2.sr_env_cfg", fromlist=["x"]).study_s8_sr(self, {})'
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-ap.add_argument("--recipe", choices=sorted(RECIPES), required=True)
-ap.add_argument("--rule", choices=("rho", "quantile"), required=True)
+ap.add_argument("--recipe", choices=sorted(RECIPES))
+ap.add_argument("--rule", choices=("rho", "quantile"))
+ap.add_argument("--edit", action="append", default=[], help="(2026-12-10, study s9) the job's edit_raw lines given whole (repeatable) "
+                "instead of --recipe / --rule; the env's own ADR rule is used and reported")
 ap.add_argument("--num_envs", type=int, default=4096)
 ap.add_argument("--iterations", type=int, default=400)
 ap.add_argument("--out", required=True)
@@ -64,11 +66,12 @@ ap.add_argument("--train_log", default="/tmp/claude-1000/s/961237048141/scratchp
                 help="the parent run's training log (its last iteration's Curriculum/* values are compared with the levels set here)")
 AppLauncher.add_app_launcher_args(ap)
 args = ap.parse_args()
+assert args.edit or (args.recipe and args.rule), "give --recipe and --rule, or --edit"
 args.headless = True
 app = AppLauncher(args).app
 
 os.makedirs(args.out, exist_ok=True)
-EDITS = [GENE.format(RECIPES[args.recipe] + (', adr_rule="quantile"' if args.rule == "quantile" else "")), BANK]
+EDITS = list(args.edit) or [GENE.format(RECIPES[args.recipe] + (', adr_rule="quantile"' if args.rule == "quantile" else "")), BANK]
 job = os.path.join(args.out, "job_edits.json")
 with open(job, "w") as f:
     json.dump({"job": f"smoke_gate_rule_{args.recipe}_{args.rule}", "edit_raw": EDITS}, f, indent=1)
@@ -227,6 +230,8 @@ def main():
     env = RslRlVecEnvWrapper(gym.make(TASK, cfg=cfg), clip_actions=agent_cfg.clip_actions)
     base = env.unwrapped
     a = base.adr
+    if args.edit:
+        args.rule = a.rule
     assert a.rule == args.rule, f"the env's ADR rule {a.rule} != --rule {args.rule}"
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)   # no writer: no tensorboard, no wandb
     infos = runner.load(args.checkpoint)
@@ -259,7 +264,9 @@ def main():
         row = {"it": it - it0, **book.take(), "action_std": float(kw["action_std"].mean()),
                "collect_s": kw["collect_time"], "learn_s": kw["learn_time"], "adr": adr_record(a),
                "curr": {k[len("Curriculum/"):]: float(v) for k, v in ex.items() if k.startswith("Curriculum/") and "/adr/" not in k},
-               "loss": {k: float(v) for k, v in kw["loss_dict"].items()}}
+               "loss": {k: float(v) for k, v in kw["loss_dict"].items()},
+               "rew": {k[len("Episode_Reward/"):]: float(v) for k, v in ex.items() if k.startswith("Episode_Reward/")}}   # the last step's
+        #                                                             finished episodes, per term per second (the reward manager's log)
         if probe is not None:
             row["fs_probe"] = [probe.checked, probe.maxdiff]
         if first_widen["it"] is None and sum(a.n_widen.values()):
