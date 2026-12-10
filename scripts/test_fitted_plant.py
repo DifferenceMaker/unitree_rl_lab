@@ -34,7 +34,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 H12 = REPO / "source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/h1_2"
-DEFAULT_TABLE_MD5 = "a2b0dcf684837c776e451aa80c295529"     # json.dumps(adr_ranges.table(), sort_keys=True) at 3e5260c
+DEFAULT_TABLE_MD5 = "3d3b4a5cbf5e5c42801e6c24f0a2f758"     # json.dumps(adr_ranges.table(), sort_keys=True). 3e5260c (sr1 / sr2): a2b0dcf684837c776e451aa80c295529;
+# 2026-12-10 (daf16e1) the two ankle-roll stick rows moved with the re-measured friction (0.83 / 0.74 -> 1.11 / 0.99 Nm), the other 41 leaves are equal
 FAILS = []
 
 
@@ -129,7 +130,7 @@ def test_adr_table(FP, RA):
 def test_unchanged(FP, RA):
     print("3. nothing old moved")
     md5 = hashlib.md5(json.dumps(RA.table(), sort_keys=True).encode()).hexdigest()
-    check(md5 == DEFAULT_TABLE_MD5, f"the default five-group table: md5 {md5[:12]} = 3e5260c's {DEFAULT_TABLE_MD5[:12]}")
+    check(md5 == DEFAULT_TABLE_MD5, f"the default five-group table: md5 {md5[:12]} = the pinned {DEFAULT_TABLE_MD5[:12]} (3e5260c's + the 2026-12-10 ankle-roll rows)")
     F = RA.DEFAULTS["gain"]["full"]
     one = RA.table(("gain",))
     per = RA.table(("gain",), {"gain": {"centre": {k: 0.97 for k in F}, "half0": {k: 0.03 for k in F}}})
