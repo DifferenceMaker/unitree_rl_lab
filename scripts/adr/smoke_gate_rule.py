@@ -15,6 +15,8 @@ The levels reached are printed and written to the summary next to the training l
     recipes  stick  sr1_stick_hist_adr's line, stick centre "side" (per-side friction, the default since 2026-12-09), ADR over stick only
              all5   sr1_stick_hist_adr5's line, stick centre "side", ADR over all five groups with adr_plant="n3best" (its delay centre
                     replaces the row's 9.0 ms; t41's dr_gain / dr_delay / dr_com / dr_misc 0 as in that row)
+             n3x / g3x  the extended plants n3best_x / g3_x: all five groups + enc (passive damping in the stick group, the 12 encoder
+                    centres), dr_enc_ankle 0 as well; the trunk's encoder ladder is absent, so --enc_ladder_level does nothing
     --rule rho | quantile   the pass rule (adr_rule; rho = the default, writes no keyword)
 
     ROBOT_ASSETS_DIR=<aspired-isaac-lab>/assets PYTHONPATH=<checkout>/source/unitree_rl_lab python scripts/adr/smoke_gate_rule.py \
@@ -35,12 +37,14 @@ AIL = "/home/aspired-comp-2/Projects/robot_projects/repos/aspired-isaac-lab"
 PARENT = f"{AIL}/milestone_checkpoints/sr1_stick_hist_adr_2026-12-08/model_196946.pt"
 S8_T41 = ('walk_nominal_y=0.1107, width_target=0.317, width_std=0.0505, near_walk=0.24, lin_cref=0.1099, ang_cref=0.0878, lin_l1_w=-1.1708, '
           'pose_legs_w=2.5747, torso_dev_w=-1.8805, stance_anchor="hold", dr_gain={g}, dr_fric=0.07, dr_delay={d}, dr_com={c}, '
-          'dr_enc_ankle=0.55, dr_misc={m}, stop_place_w=46.0521, feet_step_price_w=-3.4692, vy_roll_w=-0.9802, yaw_l1_w=-35.0771, '
+          'dr_enc_ankle={e}, dr_misc={m}, stop_place_w=46.0521, feet_step_price_w=-3.4692, vy_roll_w=-0.9802, yaw_l1_w=-35.0771, '
           'stand_roll_w=-0.5, enc_ap_top=0.0323, enc_floor=0.0232')
 RECIPES = {
-    "stick": S8_T41.format(g=0.8636, d=0.3521, c=0.5693, m=0.7825) + ', stick=True, stick_centre="side", history_length=5, adr=True, '
+    "stick": S8_T41.format(g=0.8636, d=0.3521, c=0.5693, m=0.7825, e=0.55) + ', stick=True, stick_centre="side", history_length=5, adr=True, '
              'adr_groups=("stick",)',
-    "all5": S8_T41.format(g=0, d=0, c=0, m=0) + ', stick=True, stick_centre="side", history_length=5, adr=True, adr_plant="n3best"',
+    "all5": S8_T41.format(g=0, d=0, c=0, m=0, e=0.55) + ', stick=True, stick_centre="side", history_length=5, adr=True, adr_plant="n3best"',
+    **{k: S8_T41.format(g=0, d=0, c=0, m=0, e=0) + ', stick=True, stick_centre="side", history_length=5, adr=True, '
+          f'adr_groups=("stick", "gain", "delay", "com", "misc", "enc"), adr_plant="{p}"' for k, p in (("n3x", "n3best_x"), ("g3x", "g3_x"))},
 }
 BANK = 'self.events.reset_pose_bank.params.__setitem__("bank", "balance_p16c_sw_enc01_2026-10-22_ff_2026-12-08.pt")'
 GENE = '__import__("unitree_rl_lab.tasks.locomotion.robots.h1_2.sr_env_cfg", fromlist=["x"]).study_s8_sr(self, {})'
@@ -116,14 +120,16 @@ def set_levels(base, cm, agent_cfg, it: int) -> dict:
     base._track_std_level = args.track_std_level % len(lv)
     for n_ in ts["reward_terms"]:
         base.reward_manager.get_term_cfg(n_).params["std"] = lv[base._track_std_level]
-    el = term("enc_ladder").params
-    base._enc_ladder["level"] = args.enc_ladder_level % len(el["levels"])
-    lm7m._set_rung(base, el["event_term_name"], el["levels"][base._enc_ladder["level"]])
+    has_enc = "enc_ladder" in cm._term_names          # absent with the ADR enc group (the extended plants: the group owns env.encoder_offset)
+    if has_enc:
+        el = term("enc_ladder").params
+        base._enc_ladder["level"] = args.enc_ladder_level % len(el["levels"])
+        lm7m._set_rung(base, el["event_term_name"], el["levels"][base._enc_ladder["level"]])
     cm.compute(env_ids=None)
     cmd = base.command_manager.get_term("base_velocity").cfg
     return {"common_step_counter": int(base.common_step_counter), "track_std_level": base._track_std_level,
             "track_std": {n_: base.reward_manager.get_term_cfg(n_).params["std"] for n_ in ts["reward_terms"]},
-            "enc_ladder_level": base._enc_ladder["level"],
+            "enc_ladder_level": base._enc_ladder["level"] if has_enc else None,
             "push_robot_velocity_range": base.event_manager.get_term_cfg("push_robot").params["velocity_range"],
             "sustained_push": {k: base.event_manager.get_term_cfg("sustained_push_apply").params[k] for k in ("force_magnitude_range", "duration_range_s")},
             "slew_dec": list(cmd.slew_dec), "cmd_ranges": {k: list(getattr(cmd.ranges, k)) for k in ("lin_vel_x", "lin_vel_y", "ang_vel_z")},
