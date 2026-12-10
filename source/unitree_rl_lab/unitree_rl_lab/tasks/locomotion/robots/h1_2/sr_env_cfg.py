@@ -12,6 +12,10 @@ s8_hist_env_cfg.study_s8_hist), so two of them cannot be called on one cfg. This
                                                                                 friction the gantry's per side
     study_s8_sr(cfg, stick=True, adr=True, ..., adr_rule="quantile")           (2026-12-09) the ADR gate's quantile pass rule (adr_env_cfg's
                                                                                 doc); the default adr_rule="rho" = the rule of every row before
+    study_s8_sr(cfg, stick=True, ..., stick_load=True)                         (2026-12-10) + load-dependent friction Fs = Fs0 + mu |tau_m|
+                                                                                on the hip pitch / roll joints, every physics step, on the
+                                                                                stick / ADR base (stick_env_cfg.gene_stick_load); also
+                                                                                stick_load_band / _read / _period. Off = every row before
 
 ORDER: the plant first, through the chain adr_env_cfg already builds (study_s8 -> stick gene -> ADR), the observation history last.
 gene_obs_history only sets observations.policy.history_length / flatten_history_dim; ADR's misc group swaps a policy term's func, never

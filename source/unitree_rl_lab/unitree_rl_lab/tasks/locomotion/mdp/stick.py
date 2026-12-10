@@ -32,6 +32,8 @@ implicit_coulomb() below is that solver model on plain tensors (the unit test's 
 
 Isaac Sim < 5 interprets the same number as a UNITLESS coefficient on the joint's spatial force (Isaac Lab's actuator_base_cfg note):
 the event refuses to run there rather than train a different plant.
+
+LOAD-DEPENDENT friction on top of this one (2026-12-10, default off): mdp/stick_load.py, Fs = Fs0 + mu |tau_m| every physics step.
 """
 from __future__ import annotations
 

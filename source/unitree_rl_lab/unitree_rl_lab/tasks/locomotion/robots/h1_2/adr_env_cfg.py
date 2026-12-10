@@ -160,8 +160,9 @@ def study_s8_adr(cfg, adr: bool = True, adr_groups=RA.GROUPS, adr_init: dict | N
                  adr_w_max: float = RA.SETTINGS["w_max"], adr_nominal_window: int = RA.SETTINGS["nominal_window"],
                  adr_plant: str | None = None, adr_rule: str = RA.RULE_SETTINGS["rule"], adr_q_pct: float = RA.RULE_SETTINGS["q_pct"],
                  adr_ref_n: int = RA.RULE_SETTINGS["ref_n"], **stick_kwargs):
-    """study_s8_stick(cfg, **stick_kwargs) (the s8 gene + the stick gene, unchanged) + ADR over adr_groups (module doc)"""
-    from .stick_env_cfg import study_s8_stick
+    """study_s8_stick(cfg, **stick_kwargs) (the s8 gene + the stick gene, unchanged) + ADR over adr_groups (module doc); the stick_load*
+    keywords (stick_env_cfg.LOAD_KEYS) add the load term after the ADR (2026-12-10)"""
+    from .stick_env_cfg import LOAD_KEYS, stick_load_option, study_s8_stick
 
     given = dict(adr_groups=adr_groups, adr_init=adr_init, adr_ranges=adr_ranges, adr_track_term=adr_track_term, adr_restore=adr_restore,
                  adr_p_boundary=adr_p_boundary, adr_rho=adr_rho, adr_n_buffer=adr_n_buffer, adr_t_hi=adr_t_hi, adr_t_lo=adr_t_lo,
@@ -177,6 +178,7 @@ def study_s8_adr(cfg, adr: bool = True, adr_groups=RA.GROUPS, adr_init: dict | N
     groups, init = RA.check_settings(adr_groups, adr_init, s8_scales, stick_kwargs.get("stick_scale"), "stick_band" in stick_kwargs, **settings)
     settings.update(RA.rule_settings(adr_rule, adr_q_pct, adr_ref_n))       # {} for the default rule: the settings exactly as before
     kw = dict(stick_kwargs)
+    load_kw = {k: kw.pop(k) for k in LOAD_KEYS if k in kw}  # (2026-12-10) the load term goes on AFTER events.adr: its base may be the ADR's
     if "stick" in groups:
         kw["stick_scale"] = 0.0                            # the ADR owns the friction: the stick gene's fixed band stays off
     if adr_plant is not None:                              # the fitted plant's centres / half-widths (refusals: fitted_plants.merge)
@@ -190,3 +192,5 @@ def study_s8_adr(cfg, adr: bool = True, adr_groups=RA.GROUPS, adr_init: dict | N
     table = {g: RA.group_table(g, spec[g], float(cfg.sim.dt)) for g in groups}
     RA.check_table(table)
     gene_adr(cfg, groups, init, table, settings, adr_track_term, float(kw.get("stick_static_ratio", 1.0)), adr_restore, adr_plant)
+    if load_kw:                                            # stick_load=True ...: load-dependent friction on the stick / ADR base
+        stick_load_option(cfg, **load_kw)
