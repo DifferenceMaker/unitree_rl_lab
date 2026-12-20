@@ -68,6 +68,16 @@ class QueuePPORunnerCfg(BasePPORunnerCfg):
 
 
 @configclass
+class GuardedPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
+    """RslRlPpoAlgorithmCfg + GuardedPPO's own fields. The extra field rides into GuardedPPO.__init__ as a kwarg
+    (construct_algorithm passes the whole algorithm cfg dict through, as for RslRlLcpPpoAlgorithmCfg)."""
+
+    class_name: str = "unitree_rl_lab.tasks.locomotion.agents.guarded_ppo:GuardedPPO"
+    adv_winsor_k: float | None = None
+    """Clamp the raw advantage to median +- k * 1.4826 * MAD before the batch normalisation; None = off."""
+
+
+@configclass
 class QueueFixedLRPPORunnerCfg(QueuePPORunnerCfg):
     """p13f (2026-09-09): QueuePPORunnerCfg with a FIXED learning rate (3e-4),
     entropy_coef unchanged (0.01). The severed-loop A/B for the balance line.
@@ -86,7 +96,7 @@ class QueueFixedLRPPORunnerCfg(QueuePPORunnerCfg):
     is restated (guards-are-per-line, 2026-09-05).
     """
 
-    algorithm = RslRlPpoAlgorithmCfg(
+    algorithm = GuardedPpoAlgorithmCfg(
         class_name="unitree_rl_lab.tasks.locomotion.agents.guarded_ppo:GuardedPPO",
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
@@ -100,6 +110,9 @@ class QueueFixedLRPPORunnerCfg(QueuePPORunnerCfg):
         lam=0.95,
         desired_kl=0.01,           # unused under schedule="fixed"
         max_grad_norm=1.0,
+        # 2026-12-17: the fixed rate has no KL brake, so a few runaway samples steered whole updates (62 collapses in 104
+        # balance runs). The clamp keeps the update a population update; see guarded_ppo.py ADVANTAGE CLAMP.
+        adv_winsor_k=10.0,
     )
 
 @configclass

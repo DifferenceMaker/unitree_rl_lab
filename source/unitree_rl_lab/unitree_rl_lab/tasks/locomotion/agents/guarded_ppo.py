@@ -37,6 +37,19 @@ actor's Adam moments untouched for when it unfreezes. ``max_grad_norm`` clipping
 in rsl_rl happens BEFORE the step and still sees the actor grads -- that only
 scales the critic step slightly during warm-up and is accepted. Logged as
 ``Loss/critic_only`` (1/0) so the phase boundary is visible in the run.
+
+ADVANTAGE CLAMP (2026-12-17, the balance line's critic blow-ups). ``adv_winsor_k`` (an algorithm cfg field,
+None = off = rsl_rl's own behaviour) clamps the RAW advantage A = R - V to median +- k * 1.4826 * MAD before the
+batch normalisation. Why: in a hard push or a fall the action mean runs away for 1-4 control steps (abs(mu)
+100-1260), the L2 action_rate on raw actions prices such a step at -4e4 .. -2.8e6 /s, and the normalisation
+(A - mean) / std then hands the whole update to about 24 of 24 576 samples: the bulk's spread drops from about
+0.94 to 0.003-0.03, and under the fixed learning rate nothing brakes that update, which trains the actor into
+more runaways (62 collapses in 104 balance runs, 0 in 686 walk runs). The clamp bounds what one sample can
+contribute to k robust deviations, whatever produced it. The returns, i.e. the critic's targets, are NOT
+touched. Cost: about 1 % of the samples are clamped per iteration (rare falls are learned from more slowly).
+Replays from p17_ctrl @86450, 300 it x 1024 envs, seeds 1-3: reward 840 / 876 / 775 against 445 / -7428 / 448
+as trained, sigma 0.49 against 0.60-1.42. Logged as ``Loss/adv_clamped_frac``. Evidence:
+logs/bal2_scaffold_2026-12-17/CRITIC_BLOWUP.md.
 """
 
 from __future__ import annotations
@@ -47,8 +60,13 @@ from rsl_rl.algorithms.ppo import PPO
 
 
 class GuardedPPO(PPO):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, adv_winsor_k: float | None = None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.adv_winsor_k = float(adv_winsor_k) if adv_winsor_k else None   # None / 0 = off
+        self._adv_clamped_frac = 0.0
+        if self.adv_winsor_k:
+            print(f"[GuardedPPO] advantage clamp ON: raw advantage clamped to median +- {self.adv_winsor_k:g} x 1.4826 MAD "
+                  f"before the batch normalisation (returns untouched)", flush=True)
         self._nonfinite_skips_total = 0
         self._nonfinite_skips_window = 0
         self.critic_warmup_updates = 0     # train.py --critic_warmup_iters; 0 = off
@@ -71,6 +89,22 @@ class GuardedPPO(PPO):
 
         self.optimizer.step = guarded_step
 
+    def compute_returns(self, obs) -> None:
+        super().compute_returns(obs)                       # GAE: storage.returns, and advantages normalised over the batch
+        k = self.adv_winsor_k
+        if not k:
+            return
+        st = self.storage
+        adv = st.returns - st.values                       # the raw advantage A = R - V again
+        med = adv.median()
+        mad = 1.4826 * (adv - med).abs().median() + 1e-8   # robust sigma: equals the std for a normal distribution
+        lo, hi = med - k * mad, med + k * mad
+        self._adv_clamped_frac = float(((adv < lo) | (adv > hi)).float().mean())
+        adv = torch.clamp(adv, lo, hi)
+        if not self.normalize_advantage_per_mini_batch:    # same rule as rsl_rl: batch normalisation unless per mini-batch
+            adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+        st.advantages = adv
+
     def update(self) -> dict[str, float]:
         self._nonfinite_skips_window = 0
         critic_only = self._updates_done < self.critic_warmup_updates
@@ -87,6 +121,8 @@ class GuardedPPO(PPO):
         loss_dict = super().update()
         loss_dict["nonfinite_skips"] = float(self._nonfinite_skips_window)
         loss_dict["critic_only"] = 1.0 if critic_only else 0.0
+        if self.adv_winsor_k:
+            loss_dict["adv_clamped_frac"] = self._adv_clamped_frac
         self._updates_done += 1
         if critic_only and (self._updates_done == 1 or self._updates_done % 100 == 0):
             # the proof line: the rate through the warm-up (the ratchet showed 1e-2 here on the H200 within the first update)
