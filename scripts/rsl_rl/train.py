@@ -57,6 +57,12 @@ parser.add_argument(
          "before the optimizer step, so the loaded critic re-fits the new reward ledger before the actor moves. "
          "Requires GuardedPPO (agent.algorithm.class_name). p14e, 2026-09-21.")
 parser.add_argument(
+    "--clip_actions", type=float, default=None,
+    help="Clamp the policy's raw action to [-c, c] before env.step (the rsl_rl wrapper's clip_actions). The env then "
+         "sees the clipped action, so action_rate and the last_action observation are bounded; PPO still stores the "
+         "unclipped sample for the log-probability. A hydra override cannot set it (the cfg default is None and the "
+         "type check refuses a float), hence this argument. Critic blow-up proof round 2, 2026-12-21.")
+parser.add_argument(
     "--reinit_critic", action="store_true", default=False,
     help="After a warmstart load, DISCARD the parent's critic: re-initialise every nn.Linear in it and wipe its "
          "Adam state (actor untouched). Pair with --critic_warmup_iters. p14e_critic_reinit, 2026-09-21.")
@@ -324,6 +330,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     agent_cfg.max_iterations = (
         args_cli.max_iterations if args_cli.max_iterations is not None else agent_cfg.max_iterations
     )
+    if args_cli.clip_actions is not None:
+        if args_cli.clip_actions <= 0:
+            raise SystemExit("[ERROR]: --clip_actions must be > 0: the wrapper clamps to [-c, c], so 0 would zero every action")
+        agent_cfg.clip_actions = float(args_cli.clip_actions)     # read by RslRlVecEnvWrapper below, dumped to agent.yaml
+        print(f"[INFO]: raw action clip ON: actions clamped to +-{agent_cfg.clip_actions:g} before env.step")
 
     # set the environment seed
     # note: certain randomizations occur in the environment initialization so we set the seed here
