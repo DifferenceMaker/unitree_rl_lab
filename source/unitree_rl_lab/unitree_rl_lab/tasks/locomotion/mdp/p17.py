@@ -186,6 +186,43 @@ def encoder_offset_ladder_still(
     return _ladder_log(S, levels)
 
 
+def encoder_offset_ladder_still_from(
+    env,
+    env_ids,
+    event_term_name: str = "encoder_offset",
+    levels: tuple = (),
+    survive_frac: float = 0.90,
+    pass_frac: float = 0.90,
+    quality_terms: tuple = QUALITY_TERMS,
+    ref_pct: float = 0.05,
+    ref_min: int = REF_MIN,
+    min_hold_steps: int = 4800,
+    hold_until_step: int = 0,
+    start_level: int = 0,
+) -> dict:
+    """(bal2 2026-12-22, option c) encoder_offset_ladder_still started at rung start_level instead of rung 0; the function above runs
+    unchanged underneath. Its first call creates the state at rung 0 and scores nothing (score_from lies one episode ahead, or the call
+    is the resume compute(None)); right after it the state moves to start_level and the reset event gets that rung, BEFORE the event
+    manager's first reset draw (CurriculumManager.compute runs first in _reset_idx). From then on the gate above decides: the reference
+    Q5 is taken on the START rung's window (its print still says 'rung 0'), promotions run on from there, there is no demotion; at the
+    top rung nothing moves (the gate only prints 'at the TOP rung'). start_level 0 = the function above, call for call."""
+    k = int(start_level)
+    assert 0 <= k < len(levels), f"[p17 ladder] start_level {start_level} outside 0..{len(levels) - 1}"
+    fresh = getattr(env, "_p17_enc_ladder", None) is None
+    out = encoder_offset_ladder_still(env, env_ids, event_term_name, levels, survive_frac, pass_frac, quality_terms, ref_pct, ref_min,
+                                      min_hold_steps, hold_until_step)
+    if fresh and k > 0:
+        S = env._p17_enc_ladder
+        assert S["level"] == 0 and S["n"] == 0 and S["thr"] is None, f"[p17 ladder] the first call left rung 0 unscored, got {S}"
+        S["level"] = k
+        _set_rung(env, event_term_name, levels[k])
+        top = " (the TOP rung: the band stays fixed)" if k == len(levels) - 1 else ""
+        print(f"[p17 ladder] step {int(env.common_step_counter)}: STARTS at rung {k} of {len(levels) - 1} = {_rung_str(levels[k])}, "
+              f"b_max {_rung_max(levels[k]):.4f}{top}", flush=True)
+        out = _ladder_log(S, levels)
+    return out
+
+
 # ── 2. the handover bank with the arm command starting at the bank's arm pose ─────────────────────────────────────────────────────────
 def reset_from_pose_bank_arm(
     env,
