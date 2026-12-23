@@ -2,7 +2,7 @@
 of the exporter change. One headless Isaac process with a tiny env: no training, no runner.learn, no wandb.
 
   1. the env exactly as the queue builds it: QUEUE_JOB_JSON = --job (the task's cfg applies its edit_raw), --num_envs envs
-  2. <out>/deploy.yaml by the CURRENT utils/export_deploy_cfg.py; --old: also <out>/old/deploy.yaml by the COMMITTED (git HEAD) exporter
+  2. <out>/deploy.yaml by the CURRENT utils/export_deploy_cfg.py; --old: also <out>/old/deploy.yaml by the exporter at --old-ref (default a562fbc, the gp1 training code)
      in the same process, on the same env, compared byte for byte (a goal-pose policy: equal except the added commands.goal_pose
      block, no line removed or changed); --reference <deploy.yaml>: <out>/deploy.yaml compared byte for byte
      with it (a milestone's stored file). A difference = exit code 3
@@ -40,7 +40,9 @@ p.add_argument("--out", required=True)
 p.add_argument("--num_envs", type=int, default=4)
 p.add_argument("--seed", type=int, default=1)
 p.add_argument("--ckpt", default=None)
-p.add_argument("--old", action="store_true", help="also export with the git HEAD exporter and compare byte for byte")
+p.add_argument("--old", action="store_true", help="also export with the exporter at --old-ref and compare byte for byte")
+p.add_argument("--old-ref", default="a562fbc", help="git ref of the exporter to compare with (default: the last commit before the goal "
+               "block, the gp1 training code)")
 p.add_argument("--reference", default=None, help="a stored deploy.yaml the new export must equal byte for byte")
 p.add_argument("--capture", type=int, default=0, help="steps of the actor rollout to capture (needs --ckpt)")
 AppLauncher.add_app_launcher_args(p)
@@ -105,7 +107,7 @@ def export_with(fn, env, out_file: Path) -> Path:
 
 def head_exporter():
     """the COMMITTED exporter (git HEAD), loaded as its own module from a temporary copy"""
-    src = subprocess.run(["git", "-C", str(REPO), "show", f"HEAD:{EXPORTER_REL}"], capture_output=True, text=True, check=True).stdout
+    src = subprocess.run(["git", "-C", str(REPO), "show", f"{args.old_ref}:{EXPORTER_REL}"], capture_output=True, text=True, check=True).stdout
     tmp = Path(tempfile.mkdtemp()) / "export_deploy_cfg_head.py"
     tmp.write_text(src)
     spec = importlib.util.spec_from_file_location("export_deploy_cfg_head", tmp)
@@ -170,6 +172,7 @@ def main(env_cfg, agent_cfg):
     files["deploy.yaml"] = md5(new)
     if args.old:
         old = export_with(head_exporter(), base, out / "old" / "deploy.yaml")
+        RESULT["old_ref"] = git("rev-parse", "--short", args.old_ref)
         files["old/deploy.yaml"] = md5(old)
         if "goal_pose" in (load_deploy(new).get("commands") or {}):
             RESULT["new_is_head_plus_goal_block"] = only_goal_block_added(new, old)
