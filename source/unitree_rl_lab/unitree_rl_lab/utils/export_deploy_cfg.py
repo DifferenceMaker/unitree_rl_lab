@@ -82,6 +82,55 @@ def _goal_pose_block(env: ManagerBasedRLEnv):
     })
 
 
+def _carry2_block(env: ManagerBasedRLEnv, cfg: dict):
+    """The carry2 walk (line carry, 2026-12-23): the hold-pose contract, written ONLY when the policy reads the carry2 hold inputs
+    (observation terms carry2_hold_x / _out / _z), so every other deploy.yaml stays byte-identical. In training each episode's hold
+    pose q_h (14 arm angles, left then right, carry2_core.ARM_JOINTS order) IS that env's default arm pose and action offset, so
+    action 0 means "hold q_h". default_joint_pos / actions.*.offset above are env 0's = the walk's nominal arms (carry2_hold_pose
+    keeps env 0 on the nominal entry). At the balance -> carry switch the deploy side replaces the 14 arm entries of both with q_h
+    (the balance stack's last COMMANDED arm targets, decision 2026-12-23) and feeds the hold inputs computed from q_h:
+        grip g = the palm centre grip_offset_m past the wrist yaw joint along the wrist_yaw_link x axis, torso_link frame (FK of the
+                 URDF below, from q_h, not from the encoders), per hand; out = y for the left hand, -y for the right
+        inputs  carry2_hold_x / _out / _z = (left, right) pairs of (value - centre) x scale (no clip), zeros when enabled is false
+    mdp/carry2_core.py has the formulas (arm_fk, grip_point, hold_features); the switch rules are the stack plan of 2026-12-23."""
+    obs_names = list(env.observation_manager.active_terms["policy"])
+    terms = [n for n in obs_names if n.startswith("carry2_hold_")]
+    if not terms:
+        return None
+    from unitree_rl_lab.tasks.locomotion.mdp import carry2 as C2M
+    from unitree_rl_lab.tasks.locomotion.mdp import carry2_core as C2
+
+    asset: Articulation = env.scene["robot"]
+    names = list(asset.data.joint_names)
+    arm_names = [f"{s}_{j}_joint" for s in C2.SIDES for j in C2.ARM_JOINTS]
+    sdk = set(n for n in env.cfg.scene.robot.joint_sdk_names if n)
+    deployable = [n for n in names if n in sdk]
+    idx_default = [deployable.index(n) for n in arm_names]          # positions in deploy.yaml default_joint_pos (articulation order)
+    q_nom = np.array(C2.NOMINAL_Q, dtype=np.float64)
+    nominal = np.concatenate([q_nom, q_nom * np.array(C2.MIRROR_SIGN, dtype=np.float64)]) + 0.0   # left, then right (mirror_q); + 0.0: no -0.0
+    env0 = np.array([cfg["default_joint_pos"][i] for i in idx_default], dtype=np.float64)
+    assert np.abs(env0 - nominal).max() < 1e-3, f"[export_deploy_cfg] carry2: env 0's arm default {env0} is not the nominal hold {nominal}"
+    offsets = {}
+    for a_name, term in zip(env.action_manager.active_terms, env.action_manager._terms.values()):
+        jid = term._joint_ids
+        cols = list(range(len(names))) if jid == slice(None) else [int(j) for j in jid]
+        offsets[a_name] = [cols.index(names.index(n)) for n in arm_names]   # positions in actions.<term>.offset
+    ev = env.event_manager.get_term_cfg(C2M.EVENT_POSE)
+    return _plain({
+        "arm_joints": arm_names,
+        "arm_index_default_joint_pos": idx_default,
+        "arm_index_action_offset": offsets,
+        "nominal_q_hold": nominal.tolist(),
+        "q_hold_source": "commanded",
+        "switch": {"arm_park": False, "shadow_q_hold": "rolling", "freeze_at_switch": True, "arm_speed_max_rad_s": 0.05, "still_frames": 5},
+        "hold_inputs": {"terms": terms, "enabled": bool(ev.params.get("feat_on", True)), "frame": "torso_link",
+                        "grip_offset_m": C2.R_GRIP, "grip_axis": "wrist_yaw_link x", "pair_order": list(C2.SIDES),
+                        "out_sign": [1.0, -1.0], "centre": list(C2.FEAT_CENTRE), "scale": C2.FEAT_SCALE},
+        "validate": "carry2_core.check_arm on both arms (joint limits, adduction, region, clearance, statics >= M_MIN at R_RANGE[1])",
+        "urdf": C2.URDF_NAME, "urdf_md5": C2.URDF_MD5,
+    })
+
+
 class _TolerantLoader(yaml.SafeLoader):
     """a dumped agent.yaml / env.yaml may carry !!python/... tags; they are not needed here"""
 
@@ -239,6 +288,10 @@ def export_deploy_cfg(env: ManagerBasedRLEnv, log_dir):
     goal = _goal_pose_block(env)
     if goal is not None:
         cfg["commands"]["goal_pose"] = goal
+    # the carry2 hold-pose contract (2026-12-23), also at full precision; None (no key) for every policy without the hold inputs
+    carry2 = _carry2_block(env, cfg)
+    if carry2 is not None:
+        cfg["carry2"] = carry2
     # the raw-action clip (2026-12-23): the LAST top-level key, at full precision, only for a run trained with --clip_actions.
     # A different thing from actions.<term>.clip (per-joint bounds on the PROCESSED target a * scale + offset).
     rclip = _raw_action_clip(log_dir)
