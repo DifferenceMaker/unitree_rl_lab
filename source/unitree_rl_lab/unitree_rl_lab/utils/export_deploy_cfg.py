@@ -25,6 +25,63 @@ def format_value(x):
         return x
 
 
+def _plain(x):
+    """tuples -> lists and numpy / torch scalars -> float or bool, at FULL precision (format_value keeps 3 significant digits)"""
+    if isinstance(x, dict):
+        return {str(k): _plain(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_plain(v) for v in x]
+    if isinstance(x, (bool, np.bool_)):
+        return bool(x)
+    if isinstance(x, (int, np.integer)):
+        return int(x)
+    if isinstance(x, (float, np.floating)):
+        return float(x)
+    if hasattr(x, "item"):                       # a 0-d torch tensor
+        return _plain(x.item())
+    return x
+
+
+def _goal_pose_block(env: ManagerBasedRLEnv):
+    """The goal-pose walk (line gp, 2026-12-23): what the deploy side needs to build the observation terms goal_slots / goal_fine
+    and to judge the observed "stop stepping" box, read from the env's GoalPoseCommand, so the robot stack holds no number of its
+    own (mdp/gp_core.py has the formulas):
+        error   e = (ex, ey, eyaw): the world goal seen from the torso_link point `point` (its ground projection), in the torso_link
+                heading frame (x ahead, y left), eyaw = wrap(goal yaw - torso_link yaw); m, m, rad. No goal -> e = 0.
+        slots   s = min(max(k e, lo), hi)                  (goal_slots, the parent walk's three command columns)
+        fine    f = min(max(e / scale, -1), 1), 0 when off  (goal_fine)
+        box     inside = (|e_xy| < enter_xy and |eyaw| < enter_yaw) or (inside before and |e_xy| < leave_xy and |eyaw| < leave_yaw)
+                (m, rad); the reward's gate in training, the hand-over decision on the robot; never an observation
+    plus the error model and the goal distribution the policy was trained on (the exam's localiser model, the commander's
+    hand-over envelope). None for every other command: no key is written, so an older policy's deploy.yaml stays byte-identical."""
+    cm = getattr(env, "command_manager", None)
+    if cm is None or "base_velocity" not in cm.active_terms:
+        return None
+    term = cm.get_term("base_velocity")
+    if type(term).__name__ != "GoalPoseCommand":
+        return None
+    from unitree_rl_lab.tasks.locomotion.mdp import gp_core as GC
+
+    c = term.cfg
+    names = list(env.observation_manager.active_terms["policy"])
+    for k in ("goal_slots", "goal_fine"):
+        assert k in names, f"[export_deploy_cfg] a GoalPoseCommand policy without the observation term {k}: {names}"
+    enter_xy, enter_yaw, leave_xy, leave_yaw = term.box
+    lead = dict(c.lead)
+    lead["p"] = c.p_lead
+    return _plain({
+        "error": {"body": "torso_link", "point": GC.TORSO_POINT,
+                  "heading": "torso_link yaw = pelvis yaw + torso_joint",
+                  "frame": "the goal seen from the point, x ahead / y left in the torso heading frame; yaw = wrap(goal - torso)",
+                  "units": ["m", "m", "rad"], "no_goal": "zeros"},
+        "slots": {"term": "goal_slots", "k": [c.k_xy, c.k_xy, c.k_yaw], "lo": c.box_lo, "hi": c.box_hi},
+        "fine": {"term": "goal_fine", "scale": c.fine, "on": bool(c.fine_on)},
+        "box": {"enter_xy": enter_xy, "enter_yaw": enter_yaw, "leave_xy": leave_xy, "leave_yaw": leave_yaw},
+        "trained_error_model": dict(c.obs),
+        "trained_goals": {"goal": dict(c.goal), "lead": lead, "t0_s": c.t0, "v_nom": c.v_nom, "w_nom": c.w_nom},
+    })
+
+
 def export_deploy_cfg(env: ManagerBasedRLEnv, log_dir):
     asset: Articulation = env.scene["robot"]
     joint_sdk_names = env.cfg.scene.robot.joint_sdk_names
@@ -151,5 +208,10 @@ def export_deploy_cfg(env: ManagerBasedRLEnv, log_dir):
     if not isinstance(cfg, dict):
         cfg = class_to_dict(cfg)
     cfg = format_value(cfg)
+    # the goal-pose walk's block (2026-12-23), added AFTER format_value: its numbers keep full precision (3 significant digits would
+    # turn the torso point 0.42333 into 0.423 and the fine heading scale 5 deg = 0.0872665 rad into 0.0873)
+    goal = _goal_pose_block(env)
+    if goal is not None:
+        cfg["commands"]["goal_pose"] = goal
     with open(filename, "w") as f:
         yaml.dump(cfg, f, default_flow_style=None, sort_keys=False)
