@@ -82,6 +82,32 @@ def _goal_pose_block(env: ManagerBasedRLEnv):
     })
 
 
+class _TolerantLoader(yaml.SafeLoader):
+    """a dumped agent.yaml / env.yaml may carry !!python/... tags; they are not needed here"""
+
+
+_TolerantLoader.add_multi_constructor("tag:yaml.org,2002:python/", lambda ldr, suffix, node: None)
+
+
+def _raw_action_clip(log_dir):
+    """The run's raw-action clip (2026-12-23): `clip_actions` of <log_dir>/params/agent.yaml, the file train.py dumps just before
+    this exporter runs. train.py --clip_actions c makes the rsl_rl wrapper (RslRlVecEnvWrapper.step) clamp the RAW policy output
+    to [-c, c] before env.step, so the action manager, the last_action observation and the action term all see the clamped
+    action. The deploy side must do the same: deploy.yaml gets the top-level key raw_action_clip (MovementModule policy_contract
+    clip_raw_action). None (no agent.yaml, clip_actions null) = no key, so every other policy's deploy.yaml stays byte-identical."""
+    path = os.path.join(log_dir, "params", "agent.yaml")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        agent = yaml.load(f, Loader=_TolerantLoader) or {}
+    c = agent.get("clip_actions")
+    if c is None:
+        return None
+    c = float(c)
+    assert c > 0.0, f"[export_deploy_cfg] agent.yaml clip_actions {c} must be > 0"
+    return c
+
+
 def export_deploy_cfg(env: ManagerBasedRLEnv, log_dir):
     asset: Articulation = env.scene["robot"]
     joint_sdk_names = env.cfg.scene.robot.joint_sdk_names
@@ -213,5 +239,10 @@ def export_deploy_cfg(env: ManagerBasedRLEnv, log_dir):
     goal = _goal_pose_block(env)
     if goal is not None:
         cfg["commands"]["goal_pose"] = goal
+    # the raw-action clip (2026-12-23): the LAST top-level key, at full precision, only for a run trained with --clip_actions.
+    # A different thing from actions.<term>.clip (per-joint bounds on the PROCESSED target a * scale + offset).
+    rclip = _raw_action_clip(log_dir)
+    if rclip is not None:
+        cfg["raw_action_clip"] = rclip
     with open(filename, "w") as f:
         yaml.dump(cfg, f, default_flow_style=None, sort_keys=False)
