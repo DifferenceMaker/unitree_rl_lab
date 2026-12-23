@@ -20,6 +20,10 @@ touchdown for 0.75 s) with the TRUE torso error, the precision ladder (the share
 3 deg), the observed-minus-true error, the time to the landing, the
 touchdowns to and after it, the touchdown speeds near the goal, the observation model's counters, and the MEASURED LEDGER: the per-second
 income of every reward term split by regime (walking, still off the box, inside the box moving, stopped inside the box, no goal).
+Added 2026-12-23 for the robot-noise rows (printed in every row; no random draw, nothing the policy or the reward reads): the observed
+box BY SOURCE (far = the localiser / before the marker fix, near = the markers / after it): env-seconds inside, exits per minute
+inside, FALSE exits per minute (the true error still inside the leave edge), and the HAND-OVER the stack makes (inside the observed
+box GOAL_HOLD_S = 1 s without an exit -> the balance request): its share of the goal segments, the time to it, the TRUE error at it.
 """
 from __future__ import annotations
 
@@ -71,6 +75,8 @@ class GoalPoseCommand(SlewVelocityCommand):
         self.land_e, self.land_eo, self.land_t, self.land_td = z(N, 3), z(N, 3), z(N), z(N)
         self.land_mv, self.land_b = z(N), z(N)                         # at the landing: |true pose now - the pose behind e_obs|, |bias|
         self.seg_td, self.td_after, self.left_after = z(N), z(N), z(N)
+        self.box_run, self.hand_t, self.hand_e, self.handed, self.hand_near = z(N), z(N), z(N, 3), b(N), b(N)   # the hand-over (proof)
+        self._box_acc = z(8)       # env-steps inside far / near, exits far / near, false exits far / near, goal env-steps, on near
         self._torso_j = int(self.robot.find_joints("torso_joint")[0][0])
         self.box = C.reach_box(cfg.reach_xy, cfg.reach_yaw_deg, cfg.leave_xy, cfg.leave_yaw_deg)   # asserts leave > enter
         self.om = C.ObsModel(N, float(env.step_dt), dev, dict(cfg.obs))
@@ -119,6 +125,11 @@ class GoalPoseCommand(SlewVelocityCommand):
             P["cut"] += int(g.numel())
             return
         P["ended"] += int(g.numel())
+        P["ho"] += int(self.handed[g].sum())
+        ho = g[self.handed[g]]
+        if ho.numel():
+            for k, v in (("ho_t", self.hand_t), ("ho_e", self.hand_e), ("ho_near", self.hand_near)):
+                P[k].append(v[ho].detach().float().cpu())
         ld = g[self.landed[g]]
         P["landed"] += int(ld.numel())
         if ld.numel():
@@ -151,10 +162,12 @@ class GoalPoseCommand(SlewVelocityCommand):
         self.seg_len[ids] = torch.where(to_lead, t_lead, T)
         self.time_left[ids] = torch.where(held, torch.full_like(T, 1e9), self.seg_len[ids])
         self.seg_age[ids] = 0.0
-        for buf in (self.at_goal, self.landed):
+        for buf in (self.at_goal, self.landed, self.handed, self.hand_near):
             buf[ids] = False
-        for buf in (self.land_t, self.land_td, self.seg_td, self.td_after, self.left_after, self.land_mv, self.land_b):
+        for buf in (self.land_t, self.land_td, self.seg_td, self.td_after, self.left_after, self.land_mv, self.land_b, self.box_run,
+                    self.hand_t):
             buf[ids] = 0.0
+        self.hand_e[ids] = 0.0
         self.land_e[ids] = 0.0
         self.land_eo[ids] = 0.0
         self.om.new_segment(ids[~held])
@@ -243,15 +256,31 @@ class GoalPoseCommand(SlewVelocityCommand):
         self.fine = torch.where(a3, C.fine_of(self.e_obs, tuple(self.cfg.fine)), zero) * (1.0 if self.cfg.fine_on else 0.0)
         new_at = C.inside(self.e_obs, self.at_goal, self.box) & active
         self._left = self.at_goal & ~new_at                            # left the observed box this step
+        self._count_box(new_at)
         self.at_goal = new_at
         self.vel_command_b[:] = C.reward_command(self.slots, self.at_goal, active)
+
+    def _count_box(self, new_at: torch.Tensor) -> None:
+        """proof only (no random draw; nothing the policy or the reward reads): the observed box by source, its false exits, and the
+        hand-over the stack makes (inside the observed box GOAL_HOLD_S without an exit). Called before at_goal takes new_at."""
+        goal, near = self.phase == C.GOALP, self.om.near_now
+        was, left, far = self.at_goal & goal, self._left & goal, ~near
+        tin = (torch.linalg.norm(self.e_true[:, :2], dim=1) < self.box[2]) & (self.e_true[:, 2].abs() < self.box[3])   # truly inside the leave edge
+        self._box_acc += torch.stack([(was & far).sum(), (was & near).sum(), (left & far).sum(), (left & near).sum(),
+                                      (left & far & tin).sum(), (left & near & tin).sum(), goal.sum(), (goal & near).sum()]).float()
+        self.box_run = torch.where(new_at & goal, self.box_run + float(self._env.step_dt), torch.zeros_like(self.box_run))
+        first = goal & ~self.handed & (self.box_run >= C.GOAL_HOLD_S - 1e-6)
+        self.handed |= first
+        self.hand_t = torch.where(first, self.seg_age, self.hand_t)
+        self.hand_e = torch.where(first.unsqueeze(1), self.e_true, self.hand_e)
+        self.hand_near = torch.where(first, near, self.hand_near)
 
     # ── proof ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
     @staticmethod
     def _proof_reset() -> dict:
         return dict(seg_goal=0, seg_lead=0, seg_none=0, switches=0, ended=0, cut=0, landed=0, e=[], eo=[], t=[], td_to=[], td_after=[],
                     left_after=[], kind=[], lock=[], mv=[], b=[], switch_v=[], vz=[], env_s=0.0, post_s=0.0, post_td=0.0, none_s=0.0,
-                    none_td=0.0)
+                    none_td=0.0, ho=0, ho_t=[], ho_e=[], ho_near=[])
 
     def _print_proof(self):
         P, env, om = self._P, self._env, self.om
@@ -286,6 +315,25 @@ class GoalPoseCommand(SlewVelocityCommand):
               f"lead -> goal switches {P['switches']} at base speed p50 / p90 {q(sv, 0.5):.2f} / {q(sv, 0.9):.2f} m/s; observation model: "
               f"{om.refresh / max(1e-6, P['env_s']):.2f} refreshes / env-s, {om.fixes} marker fixes (mean jump "
               f"{1e3 * om.fix_jump_sum / max(1, om.fixes):.0f} mm), {om.kicks} kicks", flush=True)
+        # the observed box by source and the stack's hand-over (2026-12-23, the robot-noise rows; printed in every row)
+        a, dt = self._box_acc.tolist(), float(env.step_dt)
+        self._box_acc.zero_()
+        s_far, s_near = a[0] * dt, a[1] * dt
+        pm = lambda x, s: 60.0 * x / s if s > 0 else float("nan")                         # noqa: E731  per minute inside the box
+        he, ht, hn = cat("ho_e"), cat("ho_t"), cat("ho_near")
+        he = he.view(-1, 3)
+        hxy, hyaw = torch.linalg.norm(he[:, :2], dim=1), he[:, 2].abs()
+        hr = C.ladder_within(he).float().mean(dim=0).tolist() if he.numel() else [float("nan")] * len(C.LADDER)
+        print(f"[gp proof] the observed box by source (far = the localiser / before the marker fix, near = the markers / after it), goal "
+              f"segments: far {s_far:.0f} env-s inside, {int(a[2])} exits = {pm(a[2], s_far):.2f} per min, FALSE {int(a[4])} = "
+              f"{pm(a[4], s_far):.2f} per min; near {s_near:.0f} env-s inside, {int(a[3])} exits = {pm(a[3], s_near):.2f} per min, FALSE "
+              f"{int(a[5])} = {pm(a[5], s_near):.2f} per min (false = the true error still inside the leave edge); the near source in use "
+              f"{a[7] / max(1.0, a[6]):.3f} of the goal env-steps; HAND-OVER (inside the box {C.GOAL_HOLD_S:g} s without an exit) in "
+              f"{P['ho']} = {P['ho'] / max(1, P['ended']):.3f} of the ended goal segments, time to it p50 / p90 {q(ht, 0.5):.2f} / "
+              f"{q(ht, 0.9):.2f} s, true error at it xy p50 / p90 {1e3 * q(hxy, 0.5):.0f} / {1e3 * q(hxy, 0.9):.0f} mm, yaw p50 / p90 "
+              f"{math.degrees(q(hyaw, 0.5)):.1f} / {math.degrees(q(hyaw, 0.9)):.1f} deg, rungs "
+              + ", ".join(f"{100 * xy:g} cm / {yd:g} deg {s:.3f}" for (xy, yd), s in zip(C.LADDER, hr))
+              + f", on the near source {mean(hn):.2f}", flush=True)
         om.refresh, om.fixes, om.fix_jump_sum, om.kicks = 0, 0, 0.0, 0
         if self._led is not None:
             names = list(self._env.reward_manager._term_names)

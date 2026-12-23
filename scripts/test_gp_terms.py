@@ -19,6 +19,12 @@ wrapper is exercised by the 90-iteration smokes.
  11. the false exits of the observed box: a robot standing still at a true (1 cm, 1 deg) and (2 cm, 2 deg) after the marker fix, the
      error observed through ObsModel (OBS as coded), Monte Carlo: the probability per refresh and the mean time between exits for the
      old rule (enter 4 cm / 8 deg, leave 1.25 x), the 1.25 x rule on the new enter edge, and the new edges; noise + bias, then with kicks.
+     2026-12-23, the ROBOT's two sources (OBS_ROBOT, rows gp1_robot / gp1_robot_lidar): the same robot on the localiser alone (AR(1)
+     0.8 / 2.9 cm / 0.28 deg at 5.1 Hz) and on the markers, per source.
+ 12. the robot's model (2026-12-23): the localiser's AR(1) noise (sd per axis, lag-1 and lag-2 correlation of the published error over
+     many fixes); the source switch (the localiser's offset is the step, the markers replace the localiser inside their distance and
+     give it back outside); the per-segment draws (marker share, distance, offset, ages, refreshes, noise); no markers at mk_share 0; the
+     DEFAULT path bit-identical to a562fbc's gp_core (the code the nine gp1 rows train with), the global RNG stream included.
 Usage: python -I scripts/test_gp_terms.py   (the isaacsim env's python for test 10)   -> "ALL PASS"
 """
 import ast
@@ -462,11 +468,226 @@ def t11_false_exits():
     print(f"  {'OPEN' if tb_new < 30.0 else 'note'}: with the kicks as coded (re-fix jumps 0.03 /s, 2-5 cm, +-2 deg, decaying over 5 s) the new "
           f"edges give one exit every {tb_new:.0f} s at a true 1 cm / 1 deg (the old rule {kb[list(names)[0]][1]:.0f} s); the yaw leave edge "
           f"4.75 deg gives {kb[list(names)[3]][1]:.0f} s, 5 deg {kb[list(names)[4]][1]:.0f} s (not applied: a design decision)")
+    t11_robot(new)
+
+
+def robot_cfg(kicks=False, **rb):
+    """OBS with the robot's two sources (OBS_ROBOT + `rb` overrides); OBS's kicks off unless asked"""
+    return om_cfg(robot=dict(C.OBS_ROBOT, **rb), **({} if kicks else {"kick_rate": 0.0}))
+
+
+def false_exits_robot(e_cm, e_deg, rules, n=1500, T=120.0, dt=0.02, seed=12, kicks=False, **rb):
+    """the robot's two sources: a robot standing still at a TRUE error (e_cm ahead, e_deg), the localiser's offset ZERO (the error it
+    reads is centred on where it stands: the noise alone, then the kicks), every rule run on the SAME e_obs stream, starting inside.
+    Returns ({rule: (P(exit | a refresh while inside), mean s between exits, share of time inside)}, P(a refresh beyond each rule's
+    leave edge), the share of the time on the markers)"""
+    om = C.ObsModel(n, dt, "cpu", robot_cfg(kicks, **{"loc_off_m": (0.0, 0.0), "loc_off_yaw_deg": (0.0, 0.0), **rb}),
+                    torch.Generator().manual_seed(seed))
+    pose, act = torch.zeros(n, 3), torch.ones(n, dtype=torch.bool)
+    goal = torch.tensor([[e_cm / 100.0, 0.0, R(e_deg)]]).expand(n, -1).clone()
+    d = torch.full((n,), e_cm / 100.0)
+    om.reset_episode(torch.arange(n), pose)
+    om.new_segment(torch.arange(n))
+    for _ in range(10):                                                                  # the first readings (and the switch, if markers)
+        om.step(pose, goal, act, d)
+    at = {k: torch.ones(n, dtype=torch.bool) for k in rules}
+    ex, ref_in, t_in, beyond, refs = dict.fromkeys(rules, 0), dict.fromkeys(rules, 0), dict.fromkeys(rules, 0.0), dict.fromkeys(rules, 0), 0
+    on_mk = 0.0
+    for _ in range(int(T / dt)):
+        eo = om.step(pose, goal, act, d)
+        upd = om.upd
+        refs += int(upd.sum())
+        on_mk += float(om.near_now.float().mean())
+        dxy, dyaw = torch.linalg.norm(eo[:, :2], dim=1), eo[:, 2].abs()
+        for k, box in rules.items():
+            new = C.inside(eo, at[k], box)
+            ex[k] += int((at[k] & ~new).sum())
+            ref_in[k] += int((at[k] & upd).sum())
+            beyond[k] += int((upd & ((dxy >= box[2]) | (dyaw >= box[3]))).sum())
+            t_in[k] += dt * float(new.sum())
+            at[k] = new
+    res = {k: (ex[k] / max(1, ref_in[k]), n * T / max(1, ex[k]), t_in[k] / (n * T)) for k in rules}
+    return res, {k: beyond[k] / max(1, refs) for k in rules}, on_mk / int(T / dt)
+
+
+def t11_robot(new):
+    print("  -- 2026-12-23, the ROBOT's two sources (OBS_ROBOT): a robot standing still, the localiser's offset zero, the box rules:")
+    rules = {"new (3 cm / 2 deg -> 5 cm / 4 deg)": new, "leave 7 cm / 4 deg": C.reach_box(0.03, 2.0, 0.07, 4.0),
+             "leave 10 cm / 4 deg": C.reach_box(0.03, 2.0, 0.10, 4.0)}
+    k0 = list(rules)[0]
+    out = {}
+    for name, kw in (("the localiser alone (AR(1), 5.1 Hz)", dict(p_mk=0.0)), ("the localiser alone + the kicks", dict(p_mk=0.0, kicks=True)),
+                     ("the markers (taken over at 1.0 m)", dict(p_mk=1.0, mk_d=(1.0, 1.0)))):
+        for ec in (0, 1):
+            r, pb, mk = false_exits_robot(ec, ec, rules, **kw)
+            out[(name, ec)] = (r, pb, mk)
+            print(f"  -- true ({ec} cm, {ec} deg), {name}: on the markers {mk:.2f} of the time")
+            for k, (p, tb, fin) in r.items():
+                print(f"       {k:40s} P(exit | refresh) {p:.4f}, one false exit every {tb:7.1f} s, inside {fin:.3f} of the time, "
+                      f"P(a reading beyond the leave edge) {pb[k]:.4f}")
+    # the per-reading probability beyond 5 cm / 4 deg against a direct draw of the stationary noise (x 0.8 cm, y 2.9 cm, yaw 0.28 deg)
+    g = torch.Generator().manual_seed(99)
+    sd = torch.tensor([C.OBS_ROBOT["loc_sd"][0], C.OBS_ROBOT["loc_sd"][1], R(C.OBS_ROBOT["loc_sd"][2])])
+    z = torch.randn(2_000_000, 3, generator=g) * sd + torch.tensor([0.01, 0.0, R(1.0)])
+    p_direct = float(((torch.linalg.norm(z[:, :2], dim=1) >= new[2]) | (z[:, 2].abs() >= new[3])).float().mean())
+    p_mc = out[("the localiser alone (AR(1), 5.1 Hz)", 1)][1][k0]
+    check(abs(p_mc / p_direct - 1.0) < 0.05, f"the localiser at a true 1 cm / 1 deg: a reading lies beyond 5 cm / 4 deg with P {p_mc:.4f} "
+                                              f"(a direct draw of the stationary noise: {p_direct:.4f}; GP_DESIGN section 9: 8.9 %)")
+    tb_loc = out[("the localiser alone (AR(1), 5.1 Hz)", 1)][0][k0][1]
+    check(2.0 <= tb_loc <= 6.0, f"the localiser alone, true 1 cm / 1 deg, the new edges: one false exit every {tb_loc:.1f} s (GP_DESIGN "
+                                f"section 9's AR(1) estimate: 3.5 s; the aim was at most one per 30 s)")
+    tb_mk = out[("the markers (taken over at 1.0 m)", 1)][0][k0][1]
+    mk_share = out[("the markers (taken over at 1.0 m)", 1)][2]
+    check(mk_share > 0.999 and tb_mk >= 300.0, f"the markers, true 1 cm / 1 deg: on the markers {mk_share:.3f} of the time, one false "
+                                               f"exit every {tb_mk:.0f} s (the fix spread 1-10 mm / 0.08-0.53 deg cannot reach the 5 cm / 4 deg edge)")
+    tb_k = out[("the localiser alone + the kicks", 1)][0][k0][1]
+    print(f"  note: the localiser alone with OBS's kicks: one false exit every {tb_k:.1f} s; a 7 cm leave edge gives "
+          f"{out[('the localiser alone (AR(1), 5.1 Hz)', 1)][0]['leave 7 cm / 4 deg'][1]:.1f} s, 10 cm "
+          f"{out[('the localiser alone (AR(1), 5.1 Hz)', 1)][0]['leave 10 cm / 4 deg'][1]:.1f} s (not applied: a design decision)")
+
+
+def t12_robot_model():
+    print("12. the robot's two sources (OBS_ROBOT) and the default path")
+    dt = 0.02
+    # the localiser's AR(1): a robot standing still on the goal, offset 0, no kicks, refresh fixed at 0.20 s, age 0: e_obs = -(noise)
+    n = 20000
+    om = C.ObsModel(n, dt, "cpu", robot_cfg(loc_off_m=(0.0, 0.0), loc_off_yaw_deg=(0.0, 0.0), loc_period_s=(0.2, 0.2), loc_lat_s=(0.0, 0.0),
+                                            p_mk=0.0), torch.Generator().manual_seed(5))
+    pose, act, g0, d0 = torch.zeros(n, 3), torch.ones(n, dtype=torch.bool), torch.zeros(n, 3), torch.zeros(n)
+    om.reset_episode(torch.arange(n), pose)
+    om.new_segment(torch.arange(n))
+    E = []
+    for _ in range(10 * 60):
+        eo = om.step(pose, g0, act, d0)
+        if bool(om.upd.all()):
+            E.append(eo.clone())
+    E = torch.stack(E)                                                                   # (fixes, envs, 3)
+    want = torch.tensor([C.OBS_ROBOT["loc_sd"][0], C.OBS_ROBOT["loc_sd"][1], R(C.OBS_ROBOT["loc_sd"][2])])
+    sd = E.reshape(-1, 3).std(dim=0)
+    sd0 = E[0].std(dim=0)
+    check(E.shape[0] == 60 and bool(((sd / want - 1).abs() < 0.03).all()) and bool(((sd0 / want - 1).abs() < 0.03).all()),
+          f"the localiser's published error, {E.shape[0]} fixes x {n} envs: sd x {1e3 * float(sd[0]):.2f} mm, y {1e3 * float(sd[1]):.2f} mm, "
+          f"yaw {math.degrees(float(sd[2])):.3f} deg (8 / 29 mm, 0.28 deg; the first fix already {1e3 * float(sd0[1]):.1f} mm in y: stationary start)")
+    rho = math.exp(-0.2 / C.OBS_ROBOT["loc_tau_s"])
+    Ec = E - E.mean(dim=(0, 1))
+    lag = lambda k: (Ec[k:] * Ec[:-k]).mean(dim=(0, 1)) / (Ec[k:].std(dim=(0, 1)) * Ec[:-k].std(dim=(0, 1)))   # noqa: E731
+    l1, l2 = lag(1), lag(2)
+    check(bool(((l1 - rho).abs() < 0.02).all()) and bool(((l2 - rho ** 2).abs() < 0.02).all()),
+          f"AR(1) per axis: lag-1 correlation x / y / yaw {[round(float(v), 3) for v in l1]} (exp(-0.2 / 0.4) = {rho:.3f}), lag-2 "
+          f"{[round(float(v), 3) for v in l2]} ({rho ** 2:.3f})")
+    check(om.loc_fixes == 60 * n and om.fixes == 0 and not bool(om.src_mk.any()), "mk_share 0: every reading from the localiser, no switch")
+    # the source switch: no noise, ages 0, the offset exactly 4 cm (heading 0), markers usable inside 1.0 m in every segment
+    n = 4000
+    om = C.ObsModel(n, dt, "cpu", robot_cfg(loc_sd=(0.0, 0.0, 0.0), mk_sd_lo=(0.0, 0.0, 0.0), mk_sd_hi=(0.0, 0.0, 0.0), loc_lat_s=(0.0, 0.0),
+                                            mk_lat_s=(0.0, 0.0), loc_period_s=(0.2, 0.2), mk_period_s=(0.08, 0.08), mk_slow=0.0, p_mk=1.0, mk_d=(1.0, 1.0),
+                                            loc_off_m=(0.04, 0.04), loc_off_yaw_deg=(0.0, 0.0)), torch.Generator().manual_seed(6))
+    pose = torch.zeros(n, 3)
+    goal = torch.tensor([[0.8, 0.1, R(5.0)]]).expand(n, -1).clone()
+    et = C.goal_error_b(pose[:, :2], pose[:, 2], goal)
+    om.reset_episode(torch.arange(n), pose)
+    om.new_segment(torch.arange(n))
+    for _ in range(30):
+        eo = om.step(pose, goal, act[:n], torch.full((n,), 1.5))
+    gap = torch.linalg.norm((eo - et)[:, :2], dim=1)
+    check(not bool(om.src_mk.any()) and float((gap - 0.04).abs().max()) < 1e-5,
+          f"at 1.5 m: the localiser, |e_obs - e_true| = its offset {1e3 * float(gap.mean()):.2f} mm (4 cm, any direction)")
+    for _ in range(30):
+        eo = om.step(pose, goal, act[:n], torch.full((n,), 0.9))
+    check(bool(om.src_mk.all()) and om.fixes == n and float((eo - et).abs().max()) < 1e-6 and close(om.fix_jump_sum / n, 0.04, 1e-5),
+          f"at 0.9 m: the markers took over in every env ({om.fixes} switches), e_obs = e_true (no noise, no age), the step "
+          f"{1e3 * om.fix_jump_sum / n:.2f} mm = the offset; the localiser's fixes in between not published")
+    for _ in range(12):
+        eo = om.step(pose, goal, act[:n], torch.full((n,), 1.2))
+    gap = torch.linalg.norm((eo - et)[:, :2], dim=1)
+    check(not bool(om.src_mk.any()) and float((gap - 0.04).abs().max()) < 1e-5, "back at 1.2 m: the localiser's next fix is the source again")
+    # the per-segment draws (gp1_robot's numbers)
+    n = 200000
+    om = C.ObsModel(n, dt, "cpu", robot_cfg(), torch.Generator().manual_seed(8))
+    om.reset_episode(torch.arange(n), torch.zeros(n, 3))
+    om.new_segment(torch.arange(n))
+    r = C.OBS_ROBOT
+    off = torch.linalg.norm(om.loc_off[:, :2], dim=1)
+    unit = om.loc_off[:, :2] / off.unsqueeze(1)
+    check(close(float(om.will_mk.float().mean()), r["p_mk"], 0.005) and float(om.mk_d.min()) >= 0.3 - 1e-6 and float(om.mk_d.max()) <= 1.0 + 1e-6,
+          f"markers usable in {float(om.will_mk.float().mean()):.3f} of the segments (0.8), taking over at {float(om.mk_d.min()):.2f}-"
+          f"{float(om.mk_d.max()):.2f} m")
+    oy = om.loc_off[:, 2].abs()
+    check(float(off.min()) >= 0.01 - 1e-6 and float(off.max()) <= 0.06 + 1e-6 and close(float(off.mean()), 0.035, 0.0005)
+          and float(torch.linalg.norm(unit.mean(dim=0))) < 0.01 and float(oy.min()) >= R(0.5) - 1e-7 and float(oy.max()) <= R(1.5) + 1e-7
+          and abs(float((om.loc_off[:, 2] > 0).float().mean()) - 0.5) < 0.005,
+          f"the localiser's offset: |xy| {1e3 * float(off.min()):.1f}-{1e3 * float(off.max()):.1f} mm, mean {1e3 * float(off.mean()):.1f} "
+          f"(U(10, 60): 35), any direction (|mean unit vector| {float(torch.linalg.norm(unit.mean(dim=0))):.4f}); heading "
+          f"{math.degrees(float(oy.min())):.2f}-{math.degrees(float(oy.max())):.2f} deg either sign (the exam's U(0.5, 1.5))")
+    st = lambda x: (int(x.min()), int(x.max()))                                          # noqa: E731
+    slow = float((om.mk_per >= 6).float().mean())                                        # round(U(5, 10)) >= 6 in 0.9 of the slow share
+    check(st(om.loc_lat) == (17, 20) and st(om.loc_per) == (9, 11) and st(om.mk_lat) == (8, 15) and st(om.mk_per) == (3, 10)
+          and close(slow, 0.9 * r["mk_slow"], 0.005),
+          f"ages / refreshes in env steps of 20 ms: localiser {st(om.loc_lat)} / {st(om.loc_per)} (0.34-0.40 s / 0.18-0.22 s), markers "
+          f"{st(om.mk_lat)} / {st(om.mk_per)} (0.15-0.30 s / 0.06-0.10 s, slower 0.10-0.20 s in {r['mk_slow']} of the segments: "
+          f"{slow:.3f} at >= 0.12 s, expected {0.9 * r['mk_slow']:.3f})")
+    lo, hi = torch.tensor(r["mk_sd_lo"]), torch.tensor(r["mk_sd_hi"])
+    msd = om.mk_sd * torch.tensor([1.0, 1.0, 180.0 / math.pi])
+    check(bool((msd.min(dim=0).values >= lo - 1e-6).all()) and bool((msd.max(dim=0).values <= hi + 1e-6).all()),
+          f"the markers' noise sd per segment within the fix spread at rest x {r['mk_sd_lo'][0]}-{r['mk_sd_hi'][0]} m, "
+          f"y {r['mk_sd_lo'][1]}-{r['mk_sd_hi'][1]} m, yaw {r['mk_sd_lo'][2]}-{r['mk_sd_hi'][2]} deg")
+    check(om.L == 21 and "robot" not in C.OBS, f"the ring holds the oldest age (0.40 s: {om.L} steps); OBS itself carries no 'robot' key")
+    t12_default_unchanged()
+
+
+def t12_default_unchanged(ref="a562fbc"):
+    """the DEFAULT path (OBS, no 'robot' key) against the gp_core of `ref` (the commit the nine gp1 rows train with): the same e_obs,
+    bias, marker-fix state and counters at every step, and the same global RNG stream afterwards, through resets, segments, fixes
+    and kicks"""
+    import subprocess
+    import tempfile
+    try:
+        src = subprocess.run(["git", "-C", str(REPO), "show", f"{ref}:source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/mdp/gp_core.py"],
+                             capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as ex:
+        print(f"  skip the bit-identity check (git show {ref} failed: {ex})")
+        return
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+        f.write(src)
+    O = load("gp_core_" + ref, f.name)
+    check(O.OBS == C.OBS, f"OBS unchanged against {ref}")
+    n, dt, T = 512, 0.02, 900
+    gi = torch.Generator().manual_seed(21)                                               # the scripted world (its own generator)
+    vel = (torch.rand(T, n, 3, generator=gi) - 0.5) * torch.tensor([0.02, 0.02, 0.01])
+    seg = torch.rand(T, n, generator=gi) < 0.004
+    rst = torch.rand(T, n, generator=gi) < 0.001
+    act = torch.rand(T, n, generator=gi) < 0.95
+    dist = (3.0 - torch.arange(T).float().unsqueeze(1) * 0.004 + torch.rand(T, n, generator=gi)).clamp(min=0.0)
+
+    def run(M, g):
+        if g is None:
+            torch.manual_seed(1234)
+        om = M.ObsModel(n, dt, "cpu", dict(M.OBS), g)
+        pose = torch.zeros(n, 3)
+        goal = torch.tensor([[1.0, 0.5, 0.3]]).expand(n, -1).clone()
+        om.reset_episode(torch.arange(n), pose)
+        om.new_segment(torch.arange(n))
+        out = []
+        for t in range(T):
+            pose = pose + vel[t]
+            if rst[t].any():
+                om.reset_episode(rst[t].nonzero().flatten(), pose[rst[t]])
+            if seg[t].any():
+                om.new_segment(seg[t].nonzero().flatten())
+            out.append(torch.cat([om.step(pose, goal, act[t], dist[t]).clone(), om.bias.clone(), om.locked.float().unsqueeze(1)], dim=1))
+        tail = (torch.rand(4, generator=g) if g is not None else torch.rand(4))
+        return torch.stack(out), (om.fixes, om.kicks, om.refresh, om.fix_jump_sum), tail
+
+    for label, mk in (("the global RNG (as in training)", lambda: None), ("a generator", lambda: torch.Generator().manual_seed(77))):
+        a, ca, ta = run(O, mk())
+        b, cb, tb = run(C, mk())
+        check(torch.equal(a, b) and ca == cb and torch.equal(ta, tb) and ca[0] > 0 and ca[1] > 0,
+              f"the default model == {ref}'s, {label}: e_obs, bias and the fix state bit-identical over {T} steps x {n} envs "
+              f"({ca[0]} fixes, {ca[1]} kicks, {ca[2]} refreshes), the RNG stream after it identical")
 
 
 if __name__ == "__main__":
     for t in (t1_frames, t2_slots_fine, t3_reach, t4_income, t5_draw, t6_gates_critic, t7_obs_model, t8_mirror, t9_surgery,
-              t10_timeout_bootstrap, t11_false_exits):
+              t10_timeout_bootstrap, t11_false_exits, t12_robot_model):
         t()
     print()
     if FAILS:

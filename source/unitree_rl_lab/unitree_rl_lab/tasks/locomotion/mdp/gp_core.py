@@ -17,7 +17,8 @@ THE ERROR. e = (ex, ey, eyaw): the world goal seen from the torso pose, in the t
   e_true  from the true torso pose now: the REWARD and the critic read it.
   e_obs   what the robot will really see (ObsModel): a pose from lat seconds ago, refreshed every `period` seconds and held between,
           plus noise, a slowly varying bias, and steps (the first marker fix, occasional re-fixes). The POLICY, the slots, the gates
-          and the reward's velocity command read it.
+          and the reward's velocity command read it. Rows gp1_robot / gp1_robot_lidar (2026-12-23) swap in the ROBOT's two sources
+          (OBS_ROBOT: the localiser with AR(1) noise 0.8 / 2.9 cm / 0.28 deg at 5.1 Hz, then the table markers within 1.0 m).
 
 THE SAME THREE SLOTS (the parent's command columns):   s = min(max(K e_obs, lo), hi),  K = (2, 2, 2) /s.
 THE FINE VIEW (15 new policy columns, zero first-layer weights at the warm start):   f = min(max(e_obs / FINE, -1), 1),
@@ -101,6 +102,43 @@ OBS = dict(
                                                # one tick" (robot 12-22)
     kick_rate=0.03, kick_m=(0.02, 0.05), kick_yaw_deg=2.0,   # occasional extra steps (re-fixes), per s; then decay with tau_s (assumed)
 )
+
+# ── the ROBOT's goal error: two sources as the stack deploys them (rows gp1_robot / gp1_robot_lidar, 2026-12-23) ──────────────────────
+# ON only when the obs dict carries this dict under the key "robot" (study_gp obs_robot=1); OBS above, and every row trained on it, is
+# unchanged (test 12: the default path is bit-identical to a562fbc's). It replaces OBS's white noise, bias and marker fix and OBS's
+# latency / refresh (one pair per source); OBS's kicks stay (kick_rate, kick_m, kick_yaw_deg, decaying over tau_s), on the localiser
+# only. The stack's source rule: DecisionModule services/homing_goal.py (markers when a new usable marker frame exists within
+# goal_marker_m = 1.0 m, else the newest localiser fix; never filtered, averaged or extrapolated). Per env and per source:
+#   localiser (far)  meas = pose(t - lat_L) + off + kick + R(yaw) n,   n_k = rho n_(k-1) + sqrt(1 - rho^2) sd e_k at every fix,
+#                    rho = exp(-T_L / tau_L) = exp(-0.196 / 0.4) = 0.61 at the robot's 5.1 Hz; e_obs = the goal seen from meas
+#   markers  (near)  e_obs = e(pose(t - lat_M)) + sd_M e_k (white, per reading): unbiased (the markers are the truth here), so the
+#                    switch localiser -> markers moves e_obs by -(off + kick): the 1-6 cm step
+OBS_ROBOT = dict(
+    loc_lat_s=(0.34, 0.40),           # the fix's age at the policy: 0.34-0.36 s behind the torso IMU (robot bag 12-01) + up to 0.04 s to
+                                      # reach the policy (DecisionModule -> MovementModule, the 50 Hz pick-up; chosen)
+    loc_period_s=(0.18, 0.22),        # refresh: 5.1 Hz = 0.196 s (robot bag 12-01; LIO-SAM's 0.15 s mapping interval) +-10 % (chosen)
+    loc_sd=(0.008, 0.029, 0.28),      # noise at rest, sd x (m), y (m), yaw (deg): robot bag 12-01 standing (x 0.8 cm, y 2.9 cm, yaw 0.28 deg).
+                                      # Measured in the map frame; applied in the torso heading frame (x ahead, y left): the robot facing
+                                      # the table along the map's x when it was measured is ASSUMED
+    loc_tau_s=0.4,                    # its correlation time: "correlated over a few frames" (12-01) -> 0.4 s (lm_sim's value in the exam)
+    loc_off_m=(0.01, 0.06),           # the localiser's offset from the markers: |off_xy| ~ U(1, 6) cm, any direction, per segment
+                                      # (robot 12-22: markers and localiser disagree by 1-6 cm at rest)
+    loc_off_yaw_deg=(0.5, 1.5),       # its heading part, |.| ~ U(0.5, 1.5) deg, random sign: NOT measured (the goal-pose exam's assumption,
+                                      # unitree_mujoco gp_exam_cases.BIAS_YAW_DEG, so training and exam share it)
+    p_mk=0.8,                         # the share of segments whose markers become usable (study_gp lever mk_share; 0 = no markers at the site)
+    mk_d=(0.3, 1.0),                  # the TRUE distance at which they take over, per segment: the stack uses them within 1.0 m once usable;
+                                      # 0.30 m = the first fix of 12-22 (at VM_APPROACH); uniform between (chosen)
+    mk_lat_s=(0.15, 0.30),            # a reading's age at the policy, per segment: camera frame -> marker error at the DecisionModule
+                                      # ~0.2-0.3 s (est. from the robot log of 12-22, markers-only mode: the marker fix against the localiser
+                                      # at entry; HOMING_VM_LATENCY_S = 0.2 landed within 2.2 cm along). The VisualModule's own 10 ms
+                                      # frame_age is only a part of it. Range around that value (chosen)
+    mk_period_s=(0.06, 0.10),         # a new reading every ~0.08 s (bags 12-21 / 12-22: 2 markers every ~0.08 s, full sets every 0.82-0.93 s)
+    mk_slow=0.3,                      # ... except in this share of segments, which refresh slower (chosen: the policy must not depend on the
+    mk_slow_period_s=(0.10, 0.20),    # fast rate; up to 0.2 s)
+    mk_sd_lo=(0.001, 0.0014, 0.08),   # white noise per reading, sd x (m), y (m), yaw (deg), drawn per segment in [lo, hi]: the fix spread
+    mk_sd_hi=(0.007, 0.010, 0.53),    # at rest (bags 12-21 / 12-22: 1-7 mm x, 1.4-10 mm y, 0.08-0.53 deg), torso heading frame
+)
+GOAL_HOLD_S = 1.0                      # s inside the observed box without an exit -> the stack's balance request (goal_hold_s; proof only)
 
 
 def wrap_pi(a: torch.Tensor) -> torch.Tensor:
@@ -283,7 +321,9 @@ class ObsModel:
         self.n, self.dt, self.dev, self.g = n, float(dt), torch.device(device), g
         self.cfg = dict(cfg)
         c = self.cfg
-        self.L = int(math.ceil(float(c["lat_s"][1]) / self.dt)) + 1
+        self.rb = dict(c["robot"]) if c.get("robot") else None                            # the robot's two sources (OBS_ROBOT), or None
+        lat_max = float(c["lat_s"][1]) if self.rb is None else max(float(self.rb["loc_lat_s"][1]), float(self.rb["mk_lat_s"][1]))
+        self.L = int(math.ceil(lat_max / self.dt)) + 1
         self.ring = torch.zeros(n, self.L, 3, device=self.dev)
         self.ptr = 0
         z = lambda *s: torch.zeros(*s, device=self.dev)                                    # noqa: E731
@@ -298,6 +338,13 @@ class ObsModel:
         self.fix_jump_sum = 0.0                                                            # kicks, refreshes
         self.kicks = 0
         self.refresh = 0
+        if self.rb is not None:
+            self._robot_init()
+
+    @property
+    def near_now(self) -> torch.Tensor:
+        """(N,) bool: the held e_obs comes from the NEAR source (the markers in the robot's model; after the marker fix in OBS's)"""
+        return self.src_mk if self.rb is not None else self.locked
 
     def _sd(self, near: torch.Tensor) -> torch.Tensor:
         c = self.cfg
@@ -314,11 +361,15 @@ class ObsModel:
     def reset_episode(self, ids: torch.Tensor, pose_now: torch.Tensor) -> None:
         """an episode reset: the ring forgets the previous episode (filled with the pose now)"""
         self.ring[ids] = pose_now.unsqueeze(1).expand(-1, self.L, -1)
+        if self.rb is not None:
+            self._robot_reset(ids)
 
     def new_segment(self, ids: torch.Tensor) -> None:
         """a new goal: lat, period, the fix distance and a far bias drawn; e_obs refreshed at the next step"""
         if ids.numel() == 0:
             return
+        if self.rb is not None:
+            return self._robot_new_segment(ids)
         c, k = self.cfg, int(ids.numel())
         lo, hi = c["lat_s"]
         self.lat_k[ids] = torch.round((lo + (hi - lo) * self._rand(k)) / self.dt).long().clamp(0, self.L - 1)
@@ -342,6 +393,8 @@ class ObsModel:
             e = goal_error_b(pose_now[:, :2], pose_now[:, 2], goal)
             self.e_obs = torch.where(active.unsqueeze(1), e, torch.zeros_like(e))
             return self.e_obs
+        if self.rb is not None:
+            return self._robot_step(goal, active, d_true)
         a = math.exp(-self.dt / float(c["tau_s"]))
         self.bias = self.bias * a + self._sd(self.locked) * math.sqrt(1.0 - a * a) * self._randn(self.n, 3)
         kick = active & (self._rand(self.n) < float(c["kick_rate"]) * self.dt)
@@ -372,5 +425,107 @@ class ObsModel:
             self.e_obs[ids] = goal_error_b(meas[:, :2], meas[:, 2], goal[ids])
             self.ctr[ids] = self.per_k[ids]
             self.refresh += int(ids.numel())
+        self.e_obs = torch.where(active.unsqueeze(1), self.e_obs, torch.zeros_like(self.e_obs))
+        return self.e_obs
+
+    # ── the robot's two sources (OBS_ROBOT; only when cfg["robot"] is set) ────────────────────────────────────────────────────────────
+    def _robot_init(self) -> None:
+        r, n, dev = self.rb, self.n, self.dev
+        deg3 = lambda v: torch.tensor([v[0], v[1], math.radians(v[2])], device=dev)       # noqa: E731  (m, m, deg) -> (m, m, rad)
+        self.loc_sd, self.mk_sd_lo, self.mk_sd_hi = deg3(r["loc_sd"]), deg3(r["mk_sd_lo"]), deg3(r["mk_sd_hi"])
+        z = lambda *s: torch.zeros(*s, device=dev)                                         # noqa: E731
+        zl = lambda: torch.zeros(n, dtype=torch.long, device=dev)                          # noqa: E731
+        zb = lambda: torch.zeros(n, dtype=torch.bool, device=dev)                          # noqa: E731
+        self.loc_n = z(n, 3)               # the localiser's AR(1) noise, torso heading frame (x ahead, y left, yaw): per env, never reset by a goal
+        self.loc_off = z(n, 3)             # its offset from the markers (world frame), per segment
+        self.kick = z(n, 3)                # OBS's re-fix kicks (world frame, decaying over tau_s), on the localiser only
+        self.mk_sd = z(n, 3)               # the markers' white noise sd, per segment
+        self.mk_d = z(n)                   # the true distance at which the markers take over, per segment
+        self.loc_lat, self.loc_per, self.loc_ctr = zl(), zl() + 1, zl()
+        self.mk_lat, self.mk_per, self.mk_ctr = zl(), zl() + 1, zl()
+        self.will_mk, self.src_mk, self.upd = zb(), zb(), zb()   # markers usable this segment / the held e_obs is a marker reading / refreshed now
+        self.loc_fixes = 0                 # localiser fixes (the AR(1)'s clock), published or not
+
+    def _robot_reset(self, ids: torch.Tensor) -> None:
+        """an episode reset: the AR(1) noise starts from its stationary law, the kicks forgotten"""
+        k = int(ids.numel())
+        if k:
+            self.loc_n[ids] = self._randn(k, 3) * self.loc_sd
+            self.kick[ids] = 0.0
+
+    def _robot_new_segment(self, ids: torch.Tensor) -> None:
+        """a new goal: both sources' age and refresh, the marker share / distance / noise, the localiser's offset; both refresh at once"""
+        r, k = self.rb, int(ids.numel())
+        U = lambda lh, *s: float(lh[0]) + (float(lh[1]) - float(lh[0])) * self._rand(k, *s)   # noqa: E731
+        steps = lambda lh: torch.round(U(lh) / self.dt).long()                                 # noqa: E731
+        self.loc_lat[ids] = steps(r["loc_lat_s"]).clamp(0, self.L - 1)
+        self.loc_per[ids] = steps(r["loc_period_s"]).clamp(min=1)
+        self.mk_lat[ids] = steps(r["mk_lat_s"]).clamp(0, self.L - 1)
+        slow = self._rand(k) < float(r["mk_slow"])                                             # the slower-refresh share
+        self.mk_per[ids] = torch.where(slow, steps(r["mk_slow_period_s"]), steps(r["mk_period_s"])).clamp(min=1)
+        self.loc_ctr[ids] = 0
+        self.mk_ctr[ids] = 0
+        self.will_mk[ids] = self._rand(k) < float(r["p_mk"])
+        self.mk_d[ids] = U(r["mk_d"])
+        self.mk_sd[ids] = self.mk_sd_lo + (self.mk_sd_hi - self.mk_sd_lo) * self._rand(k, 3)
+        m, th = U(r["loc_off_m"]), 2 * math.pi * self._rand(k)
+        yaw = torch.where(self._rand(k) < 0.5, -1.0, 1.0) * U(r["loc_off_yaw_deg"]) * (math.pi / 180.0)
+        self.loc_off[ids] = torch.stack([m * torch.cos(th), m * torch.sin(th), yaw], dim=1)
+        self.src_mk[ids] = False
+        self.locked[ids] = False
+
+    def _robot_step(self, goal: torch.Tensor, active: torch.Tensor, d_true: torch.Tensor) -> torch.Tensor:
+        """one env step of the two sources (the ring already holds the pose now); returns e_obs, 0 where no segment is active"""
+        c, r = self.cfg, self.rb
+        self.kick = self.kick * math.exp(-self.dt / float(c["tau_s"]))
+        kick = active & (self._rand(self.n) < float(c["kick_rate"]) * self.dt)
+        if kick.any():
+            k = int(kick.sum())
+            lo, hi = c["kick_m"]
+            m, th = lo + (hi - lo) * self._rand(k), 2 * math.pi * self._rand(k)
+            self.kick[kick] += torch.stack([m * torch.cos(th), m * torch.sin(th), math.radians(c["kick_yaw_deg"]) * (2 * self._rand(k) - 1)], dim=1)
+            self.kicks += k
+        mk_now = active & self.will_mk & (d_true < self.mk_d)                              # the markers usable now
+        self.upd = torch.zeros_like(self.upd)
+        # the localiser: its AR(1) noise moves at EVERY fix; the fix is published unless a marker reading is the source (homing_goal.py)
+        self.loc_ctr -= 1
+        lt = self.loc_ctr <= 0
+        if lt.any():
+            ids = lt.nonzero().flatten()
+            rho = torch.exp(-self.loc_per[ids].to(self.loc_n.dtype) * (self.dt / float(r["loc_tau_s"]))).unsqueeze(1)
+            self.loc_n[ids] = rho * self.loc_n[ids] + torch.sqrt(1.0 - rho * rho) * self.loc_sd * self._randn(int(ids.numel()), 3)
+            self.loc_ctr[ids] = self.loc_per[ids]
+            self.loc_fixes += int(ids.numel())
+            use = ids[~(mk_now & self.src_mk)[ids]]
+            if use.numel():
+                past = self.ring[use, (self.ptr - self.loc_lat[use]) % self.L]
+                nb = self.loc_n[use]
+                cy, sy = torch.cos(past[:, 2]), torch.sin(past[:, 2])
+                nw = torch.stack([cy * nb[:, 0] - sy * nb[:, 1], sy * nb[:, 0] + cy * nb[:, 1], nb[:, 2]], dim=1)   # heading -> world
+                meas = past + self.loc_off[use] + self.kick[use] + nw
+                self.src[use] = past
+                self.e_obs[use] = goal_error_b(meas[:, :2], meas[:, 2], goal[use])
+                self.src_mk[use] = False
+                self.upd[use] = True
+                self.refresh += int(use.numel())
+        # the markers: a reading every mk_per steps while usable; the first one after the localiser is the step -(off + kick)
+        self.mk_ctr -= 1
+        mt = self.mk_ctr <= 0
+        self.mk_ctr = torch.where(mt, self.mk_per, self.mk_ctr)
+        use = (mt & mk_now).nonzero().flatten()
+        if use.numel():
+            past = self.ring[use, (self.ptr - self.mk_lat[use]) % self.L]
+            e = goal_error_b(past[:, :2], past[:, 2], goal[use]) + self.mk_sd[use] * self._randn(int(use.numel()), 3)
+            sw = use[~self.src_mk[use]]
+            if sw.numel():
+                self.fixes += int(sw.numel())                                              # proof: the switches to the markers
+                self.fix_jump_sum += float(torch.linalg.norm((self.loc_off[sw] + self.kick[sw])[:, :2], dim=1).sum())
+            self.src[use] = past
+            self.e_obs[use] = torch.cat([e[:, :2], wrap_pi(e[:, 2:])], dim=1)
+            self.src_mk[use] = True
+            self.upd[use] = True
+            self.refresh += int(use.numel())
+        self.locked = self.src_mk.clone()                                                 # the proof's "on the near source"
+        self.bias = torch.where(self.src_mk.unsqueeze(1), torch.zeros_like(self.loc_off), self.loc_off + self.kick)
         self.e_obs = torch.where(active.unsqueeze(1), self.e_obs, torch.zeros_like(self.e_obs))
         return self.e_obs
